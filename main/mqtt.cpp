@@ -4,6 +4,7 @@
 #include <set>
 
 #include "BleFingerprintCollection.h"
+#include "ChipInfo.h"
 #include "GUI.h"
 #include "MqttUrl.h"
 #include "Network.h"
@@ -206,20 +207,6 @@ bool pub(const char* topic, uint8_t qos, bool retain, JsonVariantConst jsonDoc) 
     return pub(topic, qos, retain, buffer.get(), buffSize);
 }
 
-static const char* chipModel() {
-    esp_chip_info_t info;
-    esp_chip_info(&info);
-    switch (info.model) {
-        case CHIP_ESP32: return "ESP32";
-        case CHIP_ESP32S2: return "ESP32-S2";
-        case CHIP_ESP32S3: return "ESP32-S3";
-        case CHIP_ESP32C3: return "ESP32-C3";
-        case CHIP_ESP32C6: return "ESP32-C6";
-        case CHIP_ESP32H2: return "ESP32-H2";
-        default: return "ESP32";
-    }
-}
-
 static bool announce(const std::string& topic) {
     if (!pub(topic.c_str(), 0, true, doc)) return false;
     announcedTopics.insert(topic);
@@ -244,11 +231,13 @@ void commonDiscovery() {
 #endif
     doc["dev"]["cu"] = "http://" + localIp;
     // Model shows what the node is when a template named it; the chip moves to hardware version.
+    // chip: package name and silicon revision + flash chip, to compare nodes by hardware batch.
     if (board.empty()) {
-        doc["dev"]["mdl"] = chipModel();
+        doc["dev"]["mdl"] = ChipInfo::Model();
+        doc["dev"]["hw"] = ChipInfo::Hardware();
     } else {
         doc["dev"]["mdl"] = board;
-        doc["dev"]["hw"] = chipModel();
+        doc["dev"]["hw"] = ChipInfo::Model() + ", " + ChipInfo::Hardware();
     }
 }
 
