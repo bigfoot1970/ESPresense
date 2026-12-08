@@ -638,7 +638,7 @@ void loop() {
 
         // wd: self-reset for a stuck MQTT client (v5.0.0b8 flapping). Two checks:
         //  1. no telemetry delivered for 5 min (only when telemetry is enabled)
-        //  2. no MQTT session that stayed up 60 s anywhere in the last 10 min
+        //  2. no MQTT session that stayed up 60 s anywhere in the last 3 min (wd3)
         {
             static unsigned long connectedAt = 0, lastStable = millis();
             static bool wasConnected = false;
@@ -652,8 +652,8 @@ void loop() {
                 Log.println("wd: no telemetry delivered for 5 min, restarting");
                 esp_restart();
             }
-            if (t - lastStable > 10UL * 60000UL) {
-                Log.println("wd: no stable MQTT session for 10 min, restarting");
+            if (t - lastStable > 3UL * 60000UL) {
+                Log.println("wd: no stable MQTT session for 3 min, restarting");
                 esp_restart();
             }
         }
