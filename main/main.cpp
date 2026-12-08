@@ -5,6 +5,7 @@
 #include "esp_partition.h"
 
 #include "SettingsMigration.h"
+#include "ChipInfo.h"
 
 // app0 size tells a Tasmota v11 layout (0x1D0000, left by SwitchbOTA) apart from ESPresense's own (0x1E0000)
 static const esp_partition_t *app0Partition() {
@@ -558,6 +559,7 @@ void setup() {
 #endif
     Log.printf("Pre-Setup Free Mem: %lu\n", static_cast<unsigned long>(freeHeap()));
     heap_caps_register_failed_alloc_callback(heapCapsAllocFailedHook);
+    ChipInfo::Init();  // chip: read package/revision/flash ID once, before BLE and Wi-Fi start
 
     SerialImprov::Setup();
     Settings::begin();
