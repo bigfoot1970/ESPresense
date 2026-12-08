@@ -1,3 +1,4 @@
+#include "LinkStats.h"
 #include "Network.h"
 
 #include <lwip/dns.h>
@@ -62,6 +63,10 @@ void onWifi(void*, esp_event_base_t base, int32_t id, void* data) {
                 break;
             case WIFI_EVENT_STA_DISCONNECTED:
                 staConnecting = false;
+                if (data) {
+                    auto* d = (wifi_event_sta_disconnected_t*)data;
+                    LinkStats::WifiDisconnected(d->reason, d->rssi);
+                }
                 xEventGroupClearBits(events, onEth() ? LINK_UP : LINK_UP | GOT_IP);  // still online via Ethernet
                 break;
         }

@@ -5,6 +5,8 @@
 
 #include "BleFingerprintCollection.h"
 #include "ChipInfo.h"
+#include "LinkStats.h"
+#include "esp_wifi.h"
 #include "GUI.h"
 #include "MqttUrl.h"
 #include "Network.h"
@@ -76,8 +78,10 @@ void onEvent(void*, esp_event_base_t, int32_t id, void* data) {
             esp_mqtt_client_subscribe(client, configTopic.c_str(), 1);
             GUI::Connected(true, true);
             break;
-        case MQTT_EVENT_DISCONNECTED:
+        case MQTT_EVENT_DISCONNECTED: {
             isConnected = false;
+            wifi_ap_record_t ap;
+            LinkStats::MqttDisconnected(esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
             online = false;
             // The broker may have come back without its retained messages (no persistence), and
             // Home Assistant then has no configs left to rediscover this node from.
@@ -85,6 +89,7 @@ void onEvent(void*, esp_event_base_t, int32_t id, void* data) {
             GUI::Connected(true, false);
             Log.println("Disconnected from MQTT");
             break;
+        }
         case MQTT_EVENT_SUBSCRIBED:
             // Retained messages follow the SUBACK, so the window starts here, not at the subscribe
             // call (which waits behind the discovery publishes). Late arrivals are still pruned.
@@ -119,6 +124,9 @@ void onEvent(void*, esp_event_base_t, int32_t id, void* data) {
             }
             break;
         case MQTT_EVENT_ERROR:
+            if (ev->error_handle)
+                LinkStats::MqttError(ev->error_handle->error_type, ev->error_handle->esp_transport_sock_errno,
+                                     ev->error_handle->esp_tls_last_esp_err, ev->error_handle->connect_return_code);
             // esp-tls only logs the mbedTLS code (stored negated); say what the usual cause is.
             if (ev->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT && ev->error_handle->esp_tls_stack_err == -MBEDTLS_ERR_X509_CERT_VERIFY_FAILED)
                 Log.println("MQTT TLS: broker certificate not trusted (wrong CA, or it doesn't name the server as configured)");
