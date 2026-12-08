@@ -169,7 +169,7 @@ void Setup(const std::string& uri, const std::string& user, const std::string& p
     cfg.session.last_will.retain = true;
     cfg.session.keepalive = 60;
     cfg.network.reconnect_timeout_ms = 3000;
-    cfg.network.timeout_ms = 10000;
+    cfg.network.timeout_ms = 30000;  // t30: ride through Wi-Fi TX stalls instead of aborting at 10 s
     cfg.buffer.size = 1024;
     // The TLS handshake runs on this task. Measured (#2595, ESP32): ~1,124 bytes used plain,
     // ~3,080 with TLS (P-256). Telemetry reports what's left as mqttStack.
