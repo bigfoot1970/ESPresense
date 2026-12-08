@@ -7,6 +7,7 @@
 #include "SettingsMigration.h"
 #include "McastCounter.h"
 #include "ChipInfo.h"
+#include "LinkStats.h"
 
 // app0 size tells a Tasmota v11 layout (0x1D0000, left by SwitchbOTA) apart from ESPresense's own (0x1E0000)
 static const esp_partition_t *app0Partition() {
@@ -171,6 +172,8 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
             if (!mc.top.empty()) doc["mcTop"] = mc.top;
         }
     }
+    LinkStats::AddTelemetry(doc);
+    if (doc.overflowed()) Log.println("telemetry doc overflowed");
 
     if (pub(teleTopic.c_str(), 0, false, doc)) {
         lastTeleOkMillis = millis();
@@ -282,8 +285,10 @@ void setupNetwork() {
     };
     std::string hostname = "espresense-" + kebabify(room);
 
-    if (!Network::connect(ethernetType, 20, wifiTimeout, hostname))
+    if (!Network::connect(ethernetType, 20, wifiTimeout, hostname)) {
+        LinkStats::NoteRestart("boot-noconn");
         esp_restart();
+    }
 
     GUI::Connected(true, false);
 
@@ -385,8 +390,10 @@ void onMqttMessage(const char *topic, const char *payload) {
         Log.printf("%u Set    | %s to %s\n", (unsigned)xPortGetCoreID(), command.c_str(), pay.c_str());
 
         bool changed = false;
-        if (command == "restart" || command == "reboot")
+        if (command == "restart" || command == "reboot") {
+            LinkStats::NoteRestart("cmd");
             esp_restart();
+        }
         else if (command == "wifi-ssid" || command == "wifi-password")
             spurt("/" + command, pay);
         else if (command == "mqtt-url")
@@ -432,12 +439,15 @@ void reconnect(TimerHandle_t) {
     Log.printf("%u Reconnect timer\n", (unsigned)xPortGetCoreID());
     if (reconnectTries++ > 50) {
         Log.println("Too many reconnect attempts; Restarting");
+        LinkStats::NoteRestart("reconn>50");
         esp_restart();
     }
     if (!Network::isOnline()) {
         Log.printf("%u Reconnecting to Network...\n", (unsigned)xPortGetCoreID());
-        if (!Network::connect(ethernetType, 2, 40, Network::hostname(), false))
+        if (!Network::connect(ethernetType, 2, 40, Network::hostname(), false)) {
+            LinkStats::NoteRestart("wifi-reconn");
             esp_restart();
+        }
     }
     Log.printf("%u Reconnecting to MQTT...\n", (unsigned)xPortGetCoreID());
     Mqtt::reconnect();
@@ -573,6 +583,7 @@ void setup() {
     Log.printf("Pre-Setup Free Mem: %lu\n", static_cast<unsigned long>(freeHeap()));
     heap_caps_register_failed_alloc_callback(heapCapsAllocFailedHook);
     ChipInfo::Init();  // chip: read package/revision/flash ID once, before BLE and Wi-Fi start
+    LinkStats::Init();  // linkstats: snapshot last boot's disconnect causes before Wi-Fi starts
 
     SerialImprov::Setup();
     Settings::begin();
@@ -663,10 +674,12 @@ void loop() {
             if (lastTeleOkMillis == 0) lastTeleOkMillis = t;
             if (publishTele && t - lastTeleOkMillis > 5UL * 60000UL) {
                 Log.println("wd: no telemetry delivered for 5 min, restarting");
+                LinkStats::NoteRestart("wd-tele");
                 esp_restart();
             }
             if (t - lastStable > 10UL * 60000UL) {
                 Log.println("wd: no stable MQTT session for 10 min, restarting");
+                LinkStats::NoteRestart("wd-flap");
                 esp_restart();
             }
         }
@@ -679,10 +692,12 @@ void loop() {
         switch (heapWatchdogTick(freeHeap, maxAlloc, MQTT_MIN_FREE_MEMORY, MIN_MAX_ALLOC_HEAP, lowHeapPasses)) {
             case HeapTrip::FreeHeap:
                 Log.printf("Out of memory for 60s (%lu bytes free), restarting\n", static_cast<unsigned long>(freeHeap));
+                LinkStats::NoteRestart("low-heap");
                 esp_restart();
                 break;
             case HeapTrip::MaxAlloc:
                 Log.printf("Heap too fragmented for 60s (largest block %lu, %lu bytes free), restarting\n", static_cast<unsigned long>(maxAlloc), static_cast<unsigned long>(freeHeap));
+                LinkStats::NoteRestart("frag-heap");
                 esp_restart();
                 break;
             case HeapTrip::None:
