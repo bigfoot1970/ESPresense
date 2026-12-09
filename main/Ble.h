@@ -36,6 +36,9 @@ class Advert {
     std::string getManufacturerData() const;
     // iBeacon frame present: CRC-16 of the proximity UUID (no allocation).
     bool getIBeaconCrc(uint16_t& out) const;
+    // pf: true for a Tile (0xFEED/0xFEEC service UUID or service data) or an iBeacon frame
+    // (Apple 0x004C + 02 15). ESPresense nodes advertise as iBeacons, so they pass too.
+    bool isTileOrIBeacon() const;
 
    private:
     // Walk the AD structures; fn(type, data, len) returns true to stop.
