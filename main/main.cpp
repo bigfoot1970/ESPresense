@@ -7,6 +7,8 @@
 #include "SettingsMigration.h"
 #include "ChipInfo.h"
 #include "LinkStats.h"
+#include <atomic>
+extern std::atomic<uint32_t> pfPass, pfDrop;
 
 // app0 size tells a Tasmota v11 layout (0x1D0000, left by SwitchbOTA) apart from ESPresense's own (0x1E0000)
 static const esp_partition_t *app0Partition() {
@@ -158,6 +160,8 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     doc["scanStack"] = uxTaskGetStackHighWaterMark(scanTaskHandle);
     doc["loopStack"] = uxTaskGetStackHighWaterMark(nullptr);
     doc["bleStack"] = bleStack;
+    doc["pfPass"] = pfPass.load(std::memory_order_relaxed);
+    doc["pfDrop"] = pfDrop.load(std::memory_order_relaxed);
     if (auto left = Mqtt::stackLeft()) doc["mqttStack"] = left;
     LinkStats::AddTelemetry(doc);
     if (doc.overflowed()) Log.println("telemetry doc overflowed");
@@ -520,8 +524,17 @@ void reportLoop() {
     }
 }
 
+// pf: only Tiles and iBeacons reach the fingerprint collection; everything else (Apple
+// Continuity/Find My, phones, TVs, ...) is dropped here before a fingerprint is created.
+std::atomic<uint32_t> pfPass{0}, pfDrop{0};
+
 void onAdvert(const Ble::Advert &advert) {
     bleStack = uxTaskGetStackHighWaterMark(nullptr);
+    if (!advert.isTileOrIBeacon()) {
+        pfDrop.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    pfPass.fetch_add(1, std::memory_order_relaxed);
     BleFingerprintCollection::Seen(&advert);
 }
 
