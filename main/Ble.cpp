@@ -171,6 +171,25 @@ bool Advert::getIBeaconCrc(uint16_t& out) const {
     return r;
 }
 
+bool Advert::isTileOrIBeacon() const {
+    bool keep = false;
+    each([&](uint8_t t, const uint8_t* d, size_t l) {
+        if (t == BLE_HS_ADV_TYPE_MFG_DATA)
+            keep = l >= 25 && d[0] == 0x4c && d[1] == 0x00 && d[2] == 0x02 && d[3] == 0x15;
+        else if (t == BLE_HS_ADV_TYPE_INCOMP_UUIDS16 || t == BLE_HS_ADV_TYPE_COMP_UUIDS16) {
+            for (size_t o = 0; o + 2 <= l && !keep; o += 2) {
+                uint16_t u = d[o] | (d[o + 1] << 8);
+                keep = u == 0xFEED || u == 0xFEEC;
+            }
+        } else if (t == BLE_HS_ADV_TYPE_SVC_DATA_UUID16 && l >= 2) {
+            uint16_t u = d[0] | (d[1] << 8);
+            keep = u == 0xFEED || u == 0xFEEC;
+        }
+        return keep;
+    });
+    return keep;
+}
+
 std::string Advert::getManufacturerData() const {
     std::string r;
     each([&](uint8_t t, const uint8_t* d, size_t l) {
