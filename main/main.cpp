@@ -7,6 +7,20 @@
 #include "SettingsMigration.h"
 #include "ChipInfo.h"
 #include "LinkStats.h"
+#include "esp_wifi.h"
+
+// Max Wi-Fi TX power in dBm; 0 = driver default (max). Re-applied after every Wi-Fi (re)connect.
+static int wifiTxPowerDbm = 0;
+static void applyWifiTxPower() {
+    if (wifiTxPowerDbm <= 0) return;
+    int q = wifiTxPowerDbm * 4;  // driver units are 0.25 dBm
+    if (q < 8) q = 8;
+    if (q > 80) q = 80;
+    esp_err_t err = esp_wifi_set_max_tx_power((int8_t)q);
+    int8_t got = 0;
+    esp_wifi_get_max_tx_power(&got);
+    Log.printf("WiFi TX power: set %d dBm -> %s, now %.2f dBm\n", wifiTxPowerDbm, err == ESP_OK ? "ok" : esp_err_to_name(err), got / 4.0f);
+}
 
 // app0 size tells a Tasmota v11 layout (0x1D0000, left by SwitchbOTA) apart from ESPresense's own (0x1E0000)
 static const esp_partition_t *app0Partition() {
@@ -125,6 +139,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     if (!board.empty()) doc["board"] = board;
 #endif
     doc["rssi"] = Network::rssi();
+    { int8_t txq = 0; if (esp_wifi_get_max_tx_power(&txq) == ESP_OK) doc["txPwr"] = txq / 4.0f; }
     if (auto app0 = app0Partition()) doc["app0"] = app0->size;
     Battery::SendTelemetry();
 
@@ -191,6 +206,7 @@ void setupNetwork() {
     Settings::string("wifi-ssid", "", "WiFi SSID");
     Settings::pstring("wifi-password", "", "WiFi Password");
     Settings::pstring("ap-password", "", "Configuration AP Password");
+    wifiTxPowerDbm = Settings::integer("wifi_tx_power", 0, 20, 0, "Max WiFi TX power in dBm (0 = default/max)");
     auto wifiTimeout = Settings::integer("wifi_timeout", DEFAULT_WIFI_TIMEOUT, "Seconds to wait for WiFi before captive portal (-1 = forever)");
     auto portalTimeout = 1000UL * Settings::integer("portal_timeout", DEFAULT_PORTAL_TIMEOUT, "Seconds to wait in captive portal before rebooting");
     // Registered on every chip so the UI's dropdown always has its options and "None" default;
@@ -276,6 +292,7 @@ void setupNetwork() {
         LinkStats::NoteRestart("boot-noconn");
         esp_restart();
     }
+    applyWifiTxPower();
 
     GUI::Connected(true, false);
 
@@ -383,6 +400,13 @@ void onMqttMessage(const char *topic, const char *payload) {
         }
         else if (command == "wifi-ssid" || command == "wifi-password")
             spurt("/" + command, pay);
+        else if (command == "wifi_tx_power") {
+            wifiTxPowerDbm = pay.empty() ? 0 : toInt(pay);
+            if (wifiTxPowerDbm < 0) wifiTxPowerDbm = 0;
+            if (wifiTxPowerDbm > 20) wifiTxPowerDbm = 20;
+            spurt("/wifi_tx_power", toStr(wifiTxPowerDbm));
+            if (wifiTxPowerDbm == 0) esp_wifi_set_max_tx_power(80); else applyWifiTxPower();
+        }
         else if (command == "mqtt-url")
             setMqttUrl(pay);
         else if (command == "name")
@@ -435,6 +459,7 @@ void reconnect(TimerHandle_t) {
             LinkStats::NoteRestart("wifi-reconn");
             esp_restart();
         }
+        applyWifiTxPower();
     }
     Log.printf("%u Reconnecting to MQTT...\n", (unsigned)xPortGetCoreID());
     Mqtt::reconnect();
