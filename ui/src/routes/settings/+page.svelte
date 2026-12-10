@@ -35,6 +35,12 @@
         </h2>
         <p>
             <label>
+                BLE scan whitelist (by advert content, not MAC): tile ibeacon uuid:XXXX mfg:XXXX — "all" turns the filter off:<br />
+                <input name="ble_allow" placeholder={$extraSettings.defaults['ble_allow']} bind:value={$extraSettings.values['ble_allow']}/>
+            </label>
+        </p>
+        <p>
+            <label>
                 Known BLE mac addresses (no colons, space seperated):<br />
                 <input name="known_macs" bind:value={$extraSettings.values['known_macs']}/>
             </label>

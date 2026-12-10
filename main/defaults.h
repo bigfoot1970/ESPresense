@@ -56,6 +56,7 @@
 #define DEFAULT_INCLUDE ""
 #define DEFAULT_EXCLUDE ""
 #define DEFAULT_KNOWN_MACS ""
+#define DEFAULT_BLE_ALLOW "tile ibeacon"
 #define DEFAULT_KNOWN_IRKS ""
 
 #define DEFAULT_RX_REF_RSSI (-65)

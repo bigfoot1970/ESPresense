@@ -36,9 +36,8 @@ class Advert {
     std::string getManufacturerData() const;
     // iBeacon frame present: CRC-16 of the proximity UUID (no allocation).
     bool getIBeaconCrc(uint16_t& out) const;
-    // pf: true for a Tile (0xFEED/0xFEEC service UUID or service data) or an iBeacon frame
-    // (Apple 0x004C + 02 15). ESPresense nodes advertise as iBeacons, so they pass too.
-    bool isTileOrIBeacon() const;
+    // pf: true when the advert carries something the scan whitelist allows (see AdvFilter).
+    bool passes(const struct AdvFilter& f) const;
 
    private:
     // Walk the AD structures; fn(type, data, len) returns true to stop.
@@ -49,6 +48,26 @@ class Advert {
     uint8_t eventType;
     const uint8_t* data;
     uint8_t len;
+};
+
+// pf scan whitelist, matched on advert content (never on MAC, so rotating-MAC Tiles still pass).
+// Parsed from the ble_allow setting: space/comma separated tokens
+//   tile        Tile service UUID or service data 0xFEED / 0xFEEC
+//   ibeacon     Apple iBeacon frame (0x004C 02 15); ESPresense nodes advertise as iBeacons
+//   uuid:XXXX   a 16-bit service UUID or service data UUID (hex)
+//   mfg:XXXX    manufacturer data from company ID XXXX (hex, e.g. mfg:004c for any Apple advert)
+//   all         filter off: every advert passes (same as an empty setting)
+struct AdvFilter {
+    static constexpr size_t kMax = 8;
+    bool all = true;
+    bool tile = false;
+    bool ibeacon = false;
+    uint8_t nUuid = 0, nMfg = 0;
+    uint16_t uuid[kMax] = {};
+    uint16_t mfg[kMax] = {};
+    // Parse a ble_allow string. Unknown tokens are skipped and counted in *bad.
+    static AdvFilter parse(const std::string& s, int* bad = nullptr);
+    std::string toString() const;  // canonical form, as stored and published
 };
 
 using AdvertCallback = void (*)(const Advert&);

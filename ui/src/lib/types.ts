@@ -67,6 +67,7 @@ export interface MainSettings {
         room: string;
         wifi_timeout: number;
         portal_timeout: number;
+        wifi_tx_power: number;
         "wifi-ssid": string;
         "wifi-password": string;
         "ap-password": string;
@@ -92,6 +93,7 @@ export interface MainSettings {
         "wifi-password": string;
         wifi_timeout: number;
         portal_timeout: number;
+        wifi_tx_power: number;
         eth: string;
         ntp_host: string;
         mqtt_host: string;

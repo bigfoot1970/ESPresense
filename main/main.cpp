@@ -8,6 +8,7 @@
 #include "ChipInfo.h"
 #include "LinkStats.h"
 #include "esp_wifi.h"
+#include <atomic>
 
 // Max Wi-Fi TX power in dBm; 0 = driver default (max). Re-applied after every Wi-Fi (re)connect.
 static int wifiTxPowerDbm = 0;
@@ -21,8 +22,23 @@ static void applyWifiTxPower() {
     esp_wifi_get_max_tx_power(&got);
     Log.printf("WiFi TX power: set %d dBm -> %s, now %.2f dBm\n", wifiTxPowerDbm, err == ESP_OK ? "ok" : esp_err_to_name(err), got / 4.0f);
 }
-#include <atomic>
-extern std::atomic<uint32_t> pfPass, pfDrop;
+
+std::atomic<uint32_t> pfPass{0}, pfDrop{0};
+static Ble::AdvFilter pfFilters[2];
+static std::atomic<uint8_t> pfActive{0};
+static std::string bleAllow = DEFAULT_BLE_ALLOW;
+
+static void setBleAllow(const std::string &s) {
+    int bad = 0;
+    auto f = Ble::AdvFilter::parse(s, &bad);
+    uint8_t idle = pfActive.load() ^ 1;
+    pfFilters[idle] = f;
+    pfActive.store(idle);
+    bleAllow = f.toString();
+    Log.printf("BLE scan whitelist: %s%s\n", bleAllow.empty() ? "off (all adverts)" : bleAllow.c_str(),
+               bad ? " (some tokens ignored)" : "");
+}
+
 
 // app0 size tells a Tasmota v11 layout (0x1D0000, left by SwitchbOTA) apart from ESPresense's own (0x1E0000)
 static const esp_partition_t *app0Partition() {
@@ -68,6 +84,8 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
             && pub((roomsTopic + "/known_macs").c_str(), 0, true, BleFingerprintCollection::knownMacs.c_str())
             && pub((roomsTopic + "/known_irks").c_str(), 0, true, BleFingerprintCollection::knownIrks.c_str())
             && pub((roomsTopic + "/count_ids").c_str(), 0, true, BleFingerprintCollection::countIds.c_str())
+            && pub((roomsTopic + "/ble_allow").c_str(), 0, true, bleAllow.empty() ? "all" : bleAllow.c_str())
+            && pub((roomsTopic + "/wifi_tx_power").c_str(), 0, true, toStr(wifiTxPowerDbm).c_str())
             && Updater::SendOnline()
             && Inputs::SendOnline()
             && Outputs::SendOnline()
@@ -245,6 +263,7 @@ void setupNetwork() {
 
     // Settings registered after this belong to /wifi/extras
     Settings::markExtra();
+    setBleAllow(Settings::string("ble_allow", DEFAULT_BLE_ALLOW, "BLE scan whitelist: tile ibeacon uuid:XXXX mfg:XXXX (empty or all = no filter)"));
     BleFingerprintCollection::ConnectToWifi(updating);
 
     // Settings registered after this belong to /wifi/hardware
@@ -411,6 +430,11 @@ void onMqttMessage(const char *topic, const char *payload) {
             spurt("/wifi_tx_power", toStr(wifiTxPowerDbm));
             if (wifiTxPowerDbm == 0) esp_wifi_set_max_tx_power(80); else applyWifiTxPower();
         }
+        else if (command == "ble_allow") {
+            setBleAllow(pay.empty() ? DEFAULT_BLE_ALLOW : pay);
+            spurt("/ble_allow", bleAllow.empty() ? "all" : bleAllow);
+            changed = true;
+        }
         else if (command == "mqtt-url")
             setMqttUrl(pay);
         else if (command == "name")
@@ -549,13 +573,13 @@ void reportLoop() {
     }
 }
 
-// pf: only Tiles and iBeacons reach the fingerprint collection; everything else (Apple
-// Continuity/Find My, phones, TVs, ...) is dropped here before a fingerprint is created.
-std::atomic<uint32_t> pfPass{0}, pfDrop{0};
-
+// pf: only adverts the ble_allow whitelist matches (default: Tiles and iBeacons) reach the
+// fingerprint collection; everything else (Apple Continuity/Find My, phones, TVs, ...) is dropped
+// here before a fingerprint is created. Two buffers: a change writes the idle one, then flips the
+// index, so the BLE task never reads a half-written filter.
 void onAdvert(const Ble::Advert &advert) {
     bleStack = uxTaskGetStackHighWaterMark(nullptr);
-    if (!advert.isTileOrIBeacon()) {
+    if (!advert.passes(pfFilters[pfActive.load(std::memory_order_acquire)])) {
         pfDrop.fetch_add(1, std::memory_order_relaxed);
         return;
     }

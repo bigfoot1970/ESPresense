@@ -2,6 +2,8 @@
 #include "IBeacon.h"
 #include "esp_crc.h"
 
+#include <cctype>
+#include <cstdio>
 #include <cstring>
 
 #include "Logger.h"
@@ -171,23 +173,90 @@ bool Advert::getIBeaconCrc(uint16_t& out) const {
     return r;
 }
 
-bool Advert::isTileOrIBeacon() const {
+bool Advert::passes(const AdvFilter& f) const {
+    if (f.all) return true;
     bool keep = false;
+    auto uuidOk = [&](uint16_t u) {
+        if (f.tile && (u == 0xFEED || u == 0xFEEC)) return true;
+        for (uint8_t i = 0; i < f.nUuid; i++)
+            if (f.uuid[i] == u) return true;
+        return false;
+    };
     each([&](uint8_t t, const uint8_t* d, size_t l) {
-        if (t == BLE_HS_ADV_TYPE_MFG_DATA)
-            keep = l >= 25 && d[0] == 0x4c && d[1] == 0x00 && d[2] == 0x02 && d[3] == 0x15;
-        else if (t == BLE_HS_ADV_TYPE_INCOMP_UUIDS16 || t == BLE_HS_ADV_TYPE_COMP_UUIDS16) {
-            for (size_t o = 0; o + 2 <= l && !keep; o += 2) {
-                uint16_t u = d[o] | (d[o + 1] << 8);
-                keep = u == 0xFEED || u == 0xFEEC;
-            }
+        if (t == BLE_HS_ADV_TYPE_MFG_DATA && l >= 2) {
+            uint16_t company = d[0] | (d[1] << 8);
+            if (f.ibeacon && l >= 25 && company == 0x004C && d[2] == 0x02 && d[3] == 0x15) keep = true;
+            for (uint8_t i = 0; i < f.nMfg && !keep; i++)
+                if (f.mfg[i] == company) keep = true;
+        } else if (t == BLE_HS_ADV_TYPE_INCOMP_UUIDS16 || t == BLE_HS_ADV_TYPE_COMP_UUIDS16) {
+            for (size_t o = 0; o + 2 <= l && !keep; o += 2) keep = uuidOk(d[o] | (d[o + 1] << 8));
         } else if (t == BLE_HS_ADV_TYPE_SVC_DATA_UUID16 && l >= 2) {
-            uint16_t u = d[0] | (d[1] << 8);
-            keep = u == 0xFEED || u == 0xFEEC;
+            keep = uuidOk(d[0] | (d[1] << 8));
         }
         return keep;
     });
     return keep;
+}
+
+static bool parseHex16(const std::string& s, uint16_t& out) {
+    if (s.empty() || s.size() > 4) return false;
+    unsigned v = 0;
+    for (char c : s) {
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= c - '0';
+        else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
+        else return false;
+    }
+    out = (uint16_t)v;
+    return true;
+}
+
+AdvFilter AdvFilter::parse(const std::string& s, int* bad) {
+    AdvFilter f;
+    int nBad = 0;
+    bool any = false;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ' ' || s[i] == ',' || s[i] == '\t' || s[i] == ';')) i++;
+        size_t j = i;
+        while (j < s.size() && s[j] != ' ' && s[j] != ',' && s[j] != '\t' && s[j] != ';') j++;
+        if (j == i) break;
+        std::string tok = s.substr(i, j - i);
+        for (auto& c : tok) c = (char)tolower((unsigned char)c);
+        i = j;
+        uint16_t v;
+        if (tok == "all") {
+            return AdvFilter{};  // filter off
+        } else if (tok == "tile") {
+            f.tile = any = true;
+        } else if (tok == "ibeacon") {
+            f.ibeacon = any = true;
+        } else if (tok.rfind("uuid:", 0) == 0 && parseHex16(tok.substr(5), v) && f.nUuid < kMax) {
+            f.uuid[f.nUuid++] = v;
+            any = true;
+        } else if (tok.rfind("mfg:", 0) == 0 && parseHex16(tok.substr(4), v) && f.nMfg < kMax) {
+            f.mfg[f.nMfg++] = v;
+            any = true;
+        } else {
+            nBad++;
+        }
+    }
+    f.all = !any;
+    if (bad) *bad = nBad;
+    return f;
+}
+
+std::string AdvFilter::toString() const {
+    if (all) return "";
+    std::string r;
+    char b[12];
+    auto add = [&](const char* t) { if (!r.empty()) r += ' '; r += t; };
+    if (tile) add("tile");
+    if (ibeacon) add("ibeacon");
+    for (uint8_t i = 0; i < nUuid; i++) { snprintf(b, sizeof b, "uuid:%04x", uuid[i]); add(b); }
+    for (uint8_t i = 0; i < nMfg; i++) { snprintf(b, sizeof b, "mfg:%04x", mfg[i]); add(b); }
+    return r;
 }
 
 std::string Advert::getManufacturerData() const {
