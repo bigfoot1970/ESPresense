@@ -239,7 +239,7 @@ void sendImprovInfoResponse() {
 
     const char* versionString = "Dev";
 #ifdef VERSION
-    char versionBuffer[32];
+    char versionBuffer[48];
     snprintf(versionBuffer, sizeof(versionBuffer), "%s", VERSION);
     versionString = versionBuffer;
 #endif
