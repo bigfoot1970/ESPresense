@@ -176,7 +176,7 @@
 
             <div>
                 <label for="wifi-tx-power" class="block text-sm font-medium"> Max WiFi TX power in dBm (0 = default/max, 2–20) </label>
-                <input id="wifi-tx-power" type="number" name="wifi_tx_power" bind:value={$mainSettings.values.wifi_tx_power} placeholder={String($mainSettings.defaults.wifi_tx_power ?? 0)} step="1" min="0" max="20" class="mt-1 block w-full rounded-md" />
+                <input id="wifi-tx-power" type="number" name="wifi_tx_power" bind:value={$mainSettings.values.wifi_tx_power} placeholder={String($mainSettings.defaults.wifi_tx_power ?? 0)} step="0.25" min="0" max="20" class="mt-1 block w-full rounded-md" />
                 <p class="text-sm text-gray-600 dark:text-gray-300">Lower values can cut dropouts on nodes close to their AP. Applies on save (the node restarts).</p>
             </div>
 

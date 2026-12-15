@@ -15,6 +15,10 @@
 #include "freertos/event_groups.h"
 #include "nvs_flash.h"
 #include "util.h"
+
+#ifndef WIFI_COUNTRY_CODE
+#define WIFI_COUNTRY_CODE "US"  // ISO 3166 code; override with -DWIFI_COUNTRY_CODE=\"DE\" etc.
+#endif
 #ifdef USE_ETHERNET
 #include "esp_eth.h"
 #include "esp_eth_mac_esp.h"
@@ -317,6 +321,9 @@ void Setup() {
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_wifi_init(&cfg);
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    // Fixed regulatory domain: with the default (auto) policy the driver takes the country from
+    // the AP's beacon, which can change the channel list and TX limit on each association.
+    esp_wifi_set_country_code(WIFI_COUNTRY_CODE, false);
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, onWifi, nullptr);
     esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, onWifi, nullptr);
 }

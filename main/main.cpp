@@ -9,18 +9,25 @@
 #include "LinkStats.h"
 #include "esp_wifi.h"
 #include <atomic>
+#include <cmath>
 
-// Max Wi-Fi TX power in dBm; 0 = driver default (max). Re-applied after every Wi-Fi (re)connect.
-static int wifiTxPowerDbm = 0;
+// Max Wi-Fi TX power in dBm; 0 = full power. Decimals allowed (16.5); the driver works in 0.25 dB
+// and rounds down to the PHY's own steps. Applied at boot, after every Wi-Fi (re)connect, and again
+// whenever telemetry sees the driver's level move away from what was applied.
+static float wifiTxPowerDbm = 0;
+static int8_t wifiTxApplied = 0;    // driver level read back right after the last apply (0.25 dB units)
+static uint32_t wifiTxReapplies = 0;
+static std::string fmtDbm(float v) { return Sprintf("%g", (double)v); }
 static void applyWifiTxPower() {
-    if (wifiTxPowerDbm <= 0) return;
-    int q = wifiTxPowerDbm * 4;  // driver units are 0.25 dBm
+    int q = wifiTxPowerDbm > 0 ? (int)lroundf(wifiTxPowerDbm * 4) : 80;
     if (q < 8) q = 8;
     if (q > 80) q = 80;
     esp_err_t err = esp_wifi_set_max_tx_power((int8_t)q);
     int8_t got = 0;
     esp_wifi_get_max_tx_power(&got);
-    Log.printf("WiFi TX power: set %d dBm -> %s, now %.2f dBm\n", wifiTxPowerDbm, err == ESP_OK ? "ok" : esp_err_to_name(err), got / 4.0f);
+    wifiTxApplied = got;
+    Log.printf("WiFi TX power: asked %s dBm (%s) -> %s, now %.2f dBm\n", fmtDbm(q / 4.0f).c_str(),
+               wifiTxPowerDbm > 0 ? "set" : "default", err == ESP_OK ? "ok" : esp_err_to_name(err), got / 4.0f);
 }
 
 std::atomic<uint32_t> pfPass{0}, pfDrop{0};
@@ -85,7 +92,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
             && pub((roomsTopic + "/known_irks").c_str(), 0, true, BleFingerprintCollection::knownIrks.c_str())
             && pub((roomsTopic + "/count_ids").c_str(), 0, true, BleFingerprintCollection::countIds.c_str())
             && pub((roomsTopic + "/ble_allow").c_str(), 0, true, bleAllow.empty() ? "all" : bleAllow.c_str())
-            && pub((roomsTopic + "/wifi_tx_power").c_str(), 0, true, toStr(wifiTxPowerDbm).c_str())
+            && pub((roomsTopic + "/wifi_tx_power").c_str(), 0, true, fmtDbm(wifiTxPowerDbm).c_str())
             && Updater::SendOnline()
             && Inputs::SendOnline()
             && Outputs::SendOnline()
@@ -159,7 +166,20 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     if (!board.empty()) doc["board"] = board;
 #endif
     doc["rssi"] = Network::rssi();
-    { int8_t txq = 0; if (esp_wifi_get_max_tx_power(&txq) == ESP_OK) doc["txPwr"] = txq / 4.0f; }
+    {
+        int8_t txq = 0;
+        if (esp_wifi_get_max_tx_power(&txq) == ESP_OK) {
+            if (wifiTxApplied && txq != wifiTxApplied) {  // the driver moved it (reassociation, country)
+                Log.printf("WiFi TX power drifted to %.2f dBm (applied %.2f); re-applying\n", txq / 4.0f, wifiTxApplied / 4.0f);
+                wifiTxReapplies++;
+                applyWifiTxPower();
+                esp_wifi_get_max_tx_power(&txq);
+            }
+            doc["txPwr"] = txq / 4.0f;
+        }
+        doc["txSet"] = wifiTxPowerDbm;
+        if (wifiTxReapplies) doc["txFix"] = wifiTxReapplies;
+    }
     if (auto app0 = app0Partition()) doc["app0"] = app0->size;
     Battery::SendTelemetry();
 
@@ -228,7 +248,7 @@ void setupNetwork() {
     Settings::string("wifi-ssid", "", "WiFi SSID");
     Settings::pstring("wifi-password", "", "WiFi Password");
     Settings::pstring("ap-password", "", "Configuration AP Password");
-    wifiTxPowerDbm = Settings::integer("wifi_tx_power", 0, 20, 0, "Max WiFi TX power in dBm (0 = default/max)");
+    wifiTxPowerDbm = Settings::floating("wifi_tx_power", 0, 20, 0, "Max WiFi TX power in dBm (0 = full power)");
     auto wifiTimeout = Settings::integer("wifi_timeout", DEFAULT_WIFI_TIMEOUT, "Seconds to wait for WiFi before captive portal (-1 = forever)");
     auto portalTimeout = 1000UL * Settings::integer("portal_timeout", DEFAULT_PORTAL_TIMEOUT, "Seconds to wait in captive portal before rebooting");
     // Registered on every chip so the UI's dropdown always has its options and "None" default;
@@ -424,11 +444,13 @@ void onMqttMessage(const char *topic, const char *payload) {
         else if (command == "wifi-ssid" || command == "wifi-password")
             spurt("/" + command, pay);
         else if (command == "wifi_tx_power") {
-            wifiTxPowerDbm = pay.empty() ? 0 : toInt(pay);
-            if (wifiTxPowerDbm < 0) wifiTxPowerDbm = 0;
-            if (wifiTxPowerDbm > 20) wifiTxPowerDbm = 20;
-            spurt("/wifi_tx_power", toStr(wifiTxPowerDbm));
-            if (wifiTxPowerDbm == 0) esp_wifi_set_max_tx_power(80); else applyWifiTxPower();
+            float v = pay.empty() ? 0 : toFloat(pay);
+            if (!(v > 0)) v = 0;  // also catches NaN and junk
+            if (v > 20) v = 20;
+            wifiTxPowerDbm = roundf(v * 4) / 4;  // driver units are 0.25 dB
+            spurt("/wifi_tx_power", fmtDbm(wifiTxPowerDbm));
+            applyWifiTxPower();
+            changed = true;  // republishes the retained wifi_tx_power readback now, not at the next reconnect
         }
         else if (command == "ble_allow") {
             setBleAllow(pay.empty() ? DEFAULT_BLE_ALLOW : pay);
