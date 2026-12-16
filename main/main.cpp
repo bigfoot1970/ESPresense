@@ -7,6 +7,7 @@
 #include "SettingsMigration.h"
 #include "ChipInfo.h"
 #include "LinkStats.h"
+#include "CsiMotion.h"
 #include "esp_wifi.h"
 #include <atomic>
 #include <cmath>
@@ -97,6 +98,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
             && Inputs::SendOnline()
             && Outputs::SendOnline()
             && GUI::SendOnline()
+            && CsiMotion::SendOnline()
         ) {
             online = true;
             reconnectTries = 0;
@@ -121,6 +123,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
             && PowerMonitor::SendDiscovery()
             && Enrollment::SendDiscovery()
             && Battery::SendDiscovery()
+            && CsiMotion::SendDiscovery()
 #ifdef SENSORS
             && DHT::SendDiscovery()
             && AHTX0::SendDiscovery()
@@ -216,6 +219,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
     doc["pfPass"] = pfPass.load(std::memory_order_relaxed);
     doc["pfDrop"] = pfDrop.load(std::memory_order_relaxed);
     if (auto left = Mqtt::stackLeft()) doc["mqttStack"] = left;
+    CsiMotion::AddTelemetry(doc);
     LinkStats::AddTelemetry(doc);
     if (doc.overflowed()) Log.println("telemetry doc overflowed");
 
@@ -285,6 +289,7 @@ void setupNetwork() {
     Settings::markExtra();
     setBleAllow(Settings::string("ble_allow", DEFAULT_BLE_ALLOW, "BLE scan whitelist: tile ibeacon uuid:XXXX mfg:XXXX (empty or all = no filter)"));
     BleFingerprintCollection::ConnectToWifi(updating);
+    CsiMotion::ConnectToWifi();
 
     // Settings registered after this belong to /wifi/hardware
     Settings::markEndpoint("hardware");
@@ -471,6 +476,10 @@ void onMqttMessage(const char *topic, const char *payload) {
             changed = true;
         else if (Outputs::Command(command, pay))
             ;
+        else if (bool rediscover = false; CsiMotion::Command(command, pay, &rediscover)) {
+            changed = true;
+            if (rediscover) sentDiscovery = false;  // announce (or prune) the CSI motion entities
+        }
         if (changed) online = false;
     } else {
     skip:
@@ -784,6 +793,7 @@ void loop() {
     NTP::Loop();
     AXP192::Loop();
     BQ27220::Loop();
+    CsiMotion::Loop();
 #ifdef SENSORS
     DHT::Loop();
     AHTX0::Loop();
