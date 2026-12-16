@@ -92,6 +92,10 @@ uint32_t cbDropStreak = 0;
 std::atomic<uint32_t> nReplies{0}, nFormatDrops{0}, nQueueDrops{0};
 // Why replies were unusable: legacy (non-HT) rate, 40 MHz, or anything else (rx error, length).
 std::atomic<uint32_t> nNonHt{0}, nHt40{0}, nOtherFmt{0};
+// HT20 replies dropped by the hardware (rx error), and HT20 replies whose first word was invalid
+// with a layout the null bins couldn't tell; on the classic ESP32 the layout is known (assumed).
+std::atomic<uint32_t> nRxErr{0}, nFwi{0}, nFwiAssumed{0};
+std::atomic<uint8_t> lastClassicNull{0}, lastCenteredNull{0};
 std::atomic<uint16_t> lastLen{0};
 
 bool isHt20(const wifi_pkt_rx_ctrl_t& rx) { return rx.sig_mode == 1U && rx.cwb == 0U; }
@@ -117,10 +121,28 @@ void csiRx(void*, wifi_csi_info_t* info) {
         nHt40.fetch_add(1, std::memory_order_relaxed);
     }
     bool ok = info->rx_ctrl.rx_state == 0U && isHt20(info->rx_ctrl) && info->buf != nullptr && info->len > 0 && (info->len % 2U) == 0U;
+    if (info->rx_ctrl.rx_state != 0U) nRxErr.fetch_add(1, std::memory_order_relaxed);
+    Ht20BinLayout fwiLayout = Ht20BinLayout::UNKNOWN;
     if (ok && info->first_word_invalid) {
         // Usable only when the full-width layout tells which bins the invalid word covers.
+        nFwi.fetch_add(1, std::memory_order_relaxed);
         const bool fullWidth = info->len == HT20_CSI_LEN || info->len == HT20_CSI_LEN * 2U;
-        ok = fullWidth && detect_ht20_bin_layout(info->buf, HT20_CSI_LEN, true) != Ht20BinLayout::UNKNOWN;
+        if (fullWidth) {
+            fwiLayout = detect_ht20_bin_layout(info->buf, HT20_CSI_LEN, true);
+            if (fwiLayout == Ht20BinLayout::UNKNOWN) {
+                lastClassicNull.store(ht20_bins_with_energy(info->buf, HT20_CLASSIC_ONLY_NULL_BINS, sizeof(HT20_CLASSIC_ONLY_NULL_BINS)),
+                                      std::memory_order_relaxed);
+                lastCenteredNull.store(ht20_bins_with_energy(info->buf, HT20_CENTERED_ONLY_NULL_BINS, sizeof(HT20_CENTERED_ONLY_NULL_BINS), true),
+                                       std::memory_order_relaxed);
+#if CONFIG_IDF_TARGET_ESP32
+                // The classic ESP32 always delivers HT-LTF as 0..31, -32..-1 (Espressif's CSI docs);
+                // the invalid word is then DC and +1, outside the detector's band.
+                fwiLayout = Ht20BinLayout::CLASSIC;
+                nFwiAssumed.fetch_add(1, std::memory_order_relaxed);
+#endif
+            }
+        }
+        ok = fwiLayout != Ht20BinLayout::UNKNOWN;
     }
     NormalizedCSIPayload n{};
     if (ok) {
@@ -144,7 +166,7 @@ void csiRx(void*, wifi_csi_info_t* info) {
     cbChannel = channel;
 
     if (info->first_word_invalid) {
-        cbLayout = detect_ht20_bin_layout(info->buf, HT20_CSI_LEN, true);
+        cbLayout = fwiLayout;
         if (n.data != remapScratch) std::memcpy(remapScratch, n.data, HT20_CSI_LEN);
         std::memset(remapScratch, 0, 4);
         n.data = remapScratch;
@@ -572,6 +594,9 @@ void AddTelemetry(JsonDocument& doc) {
     if (nNonHt.load() || nHt40.load() || nOtherFmt.load())
         doc["csiWhy"] = Sprintf("legacy %lu ht40 %lu other %lu len %u", (unsigned long)nNonHt.load(), (unsigned long)nHt40.load(),
                                 (unsigned long)nOtherFmt.load(), (unsigned)lastLen.load());
+    if (nRxErr.load() || nFwi.load())
+        doc["csiFwi"] = Sprintf("rxerr %lu fwi %lu assumed %lu null %u/%u", (unsigned long)nRxErr.load(), (unsigned long)nFwi.load(),
+                                (unsigned long)nFwiAssumed.load(), (unsigned)lastClassicNull.load(), (unsigned)lastCenteredNull.load());
     wifi_bandwidth_t bw;
     if (esp_wifi_get_bandwidth(WIFI_IF_STA, &bw) == ESP_OK) doc["csiBw"] = bw == WIFI_BW_HT20 ? 20 : 40;
     if (auto d = nQueueDrops.load()) doc["csiQd"] = d;
