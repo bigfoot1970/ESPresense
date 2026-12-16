@@ -95,6 +95,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
             && pub((roomsTopic + "/wifi_tx_power").c_str(), 0, true, fmtDbm(wifiTxPowerDbm).c_str())
             && Updater::SendOnline()
             && Inputs::SendOnline()
+            && Touch::SendOnline()
             && Outputs::SendOnline()
             && GUI::SendOnline()
         ) {
@@ -117,6 +118,7 @@ bool sendTelemetry(unsigned int totalSeen, unsigned int totalFpSeen, unsigned in
             && Updater::SendDiscovery()
             && GUI::SendDiscovery()
             && Inputs::SendDiscovery()
+            && Touch::SendDiscovery()
             && Outputs::SendDiscovery()
             && PowerMonitor::SendDiscovery()
             && Enrollment::SendDiscovery()
@@ -292,6 +294,7 @@ void setupNetwork() {
     GUI::ConnectToWifi(updating);
 
     Inputs::ConnectToWifi(updating);
+    Touch::ConnectToWifi(updating);
     Outputs::ConnectToWifi(updating);
     PowerMonitor::ConnectToWifi(updating);
     Battery::ConnectToWifi(updating);
@@ -362,6 +365,7 @@ void setupNetwork() {
     Log.printf("Max Distance: %.2f\n", BleFingerprintCollection::maxDistance);
     GUI::SerialReport();
     Inputs::SerialReport();
+    Touch::SerialReport();
     Outputs::SerialReport();
 #ifdef SENSORS
     I2C::SerialReport();
@@ -471,6 +475,8 @@ void onMqttMessage(const char *topic, const char *payload) {
             changed = true;
         else if (Outputs::Command(command, pay))
             ;
+        else if (Touch::Command(command, pay)) {
+        }
         if (changed) online = false;
     } else {
     skip:
@@ -682,6 +688,7 @@ void setup() {
     Updater::Setup();
     GUI::Setup(false);
     Inputs::Setup();
+    Touch::Setup();
     Outputs::Setup();
     PowerMonitor::Setup();
     Battery::Setup();
@@ -777,6 +784,7 @@ void loop() {
     }
     GUI::Loop();
     Inputs::Loop();
+    Touch::Loop();
     Outputs::Loop();
     PowerMonitor::Loop();
     HttpWebServer::Loop();

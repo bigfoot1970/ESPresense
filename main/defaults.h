@@ -47,6 +47,21 @@
 // Maximum distance (in meters) to report. Devices that are calculated to be further than this distance in meters will not be reported
 #define DEFAULT_MAX_DISTANCE 16
 
+// Touch pads (the "touch" hardware setting, see Touch.h). The esp32-touchpad variant presets
+// Robert's Touchpad board (ESPHome thresholds); every other build starts with none.
+#ifdef TOUCHPAD_BOARD
+#define DEFAULT_TOUCH \
+    "[{\"name\":\"Desk Fan\",\"pin\":4,\"threshold\":950}," \
+    "{\"name\":\"Air Cleaner\",\"pin\":13,\"threshold\":1000}," \
+    "{\"name\":\"Kitchen Sink\",\"pin\":12,\"threshold\":1000}," \
+    "{\"name\":\"Grow Cabinet\",\"pin\":14,\"threshold\":1100}," \
+    "{\"name\":\"Printer Cam\",\"pin\":33,\"threshold\":1150}," \
+    "{\"name\":\"Plant Cam\",\"pin\":32,\"threshold\":1100}," \
+    "{\"name\":\"Bedroom Touch\",\"pin\":27,\"threshold\":800,\"type\":\"event\"}]"
+#else
+#define DEFAULT_TOUCH "[]"
+#endif
+
 // Seconds before reporting radar/motion cleared
 #define DEFAULT_DEBOUNCE_TIMEOUT 0.5
 

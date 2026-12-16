@@ -15,6 +15,7 @@
 #include "NTP.h"
 #include "Network.h"
 #include "Inputs.h"
+#include "Touch.h"
 #include "Outputs.h"
 #include "PowerMonitor.h"
 #include "SerialImprov.h"

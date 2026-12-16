@@ -379,6 +379,50 @@ bool sendNumberDiscovery(const std::string& slug, const std::string& name, const
     return announce(discoveryTopic);
 }
 
+bool sendMeasurementSensorDiscovery(const std::string& slug, const std::string& name, const std::string& entityCategory) {
+    commonDiscovery();
+    doc["~"] = roomsTopic;
+    doc["name"] = name;
+    doc["uniq_id"] = Sprintf("espresense_%06x_%s", (unsigned)CHIPID, slug.c_str());
+    doc["avty_t"] = "~/status";
+    doc["stat_t"] = "~/" + slug;
+    doc["stat_cla"] = "measurement";
+    if (!entityCategory.empty()) doc["entity_category"] = entityCategory;
+    const std::string discoveryTopic = Sprintf("%s/sensor/espresense_%06x/%s/config", homeAssistantDiscoveryPrefix.c_str(), (unsigned)CHIPID, slug.c_str());
+    return announce(discoveryTopic);
+}
+
+bool sendNumberDiscovery(const std::string& slug, const std::string& name, const std::string& entityCategory, float min, float max, float step) {
+    commonDiscovery();
+    doc["~"] = roomsTopic;
+    doc["name"] = name;
+    doc["uniq_id"] = Sprintf("espresense_%06x_%s", (unsigned)CHIPID, slug.c_str());
+    doc["avty_t"] = "~/status";
+    doc["stat_t"] = "~/" + slug;
+    doc["cmd_t"] = "~/" + slug + "/set";
+    doc["min"] = min;
+    doc["max"] = max;
+    doc["step"] = step;
+    doc["mode"] = "box";
+    if (!entityCategory.empty()) doc["entity_category"] = entityCategory;
+    const std::string discoveryTopic = Sprintf("%s/number/espresense_%06x/%s/config", homeAssistantDiscoveryPrefix.c_str(), (unsigned)CHIPID, slug.c_str());
+    return announce(discoveryTopic);
+}
+
+bool sendEventDiscovery(const std::string& slug, const std::string& name, std::initializer_list<const char*> eventTypes, const std::string& devClass) {
+    commonDiscovery();
+    doc["~"] = roomsTopic;
+    doc["name"] = name;
+    doc["uniq_id"] = Sprintf("espresense_%06x_%s", (unsigned)CHIPID, slug.c_str());
+    doc["avty_t"] = "~/status";
+    doc["stat_t"] = "~/" + slug;
+    auto types = doc.createNestedArray("evt_typ");
+    for (auto* t : eventTypes) types.add(t);
+    if (!devClass.empty()) doc["dev_cla"] = devClass;
+    const std::string discoveryTopic = Sprintf("%s/event/espresense_%06x/%s/config", homeAssistantDiscoveryPrefix.c_str(), (unsigned)CHIPID, slug.c_str());
+    return announce(discoveryTopic);
+}
+
 bool sendLightDiscovery(const std::string& name, const std::string& entityCategory, bool rgb, bool rgbw) {
     auto slug = slugify(name);
     commonDiscovery();

@@ -2,6 +2,11 @@
 # The chip target and sdkconfig fragments for each variant live in build.sh.
 set(FW_DEFS "FIRMWARE=\"${FW_ENV}\"" SENSORS)
 
+# Robert's Touchpad board: esp32 build with its 7 touch pads preset (DEFAULT_TOUCH).
+if(FW_ENV MATCHES "-touchpad")
+  list(APPEND FW_DEFS TOUCHPAD_BOARD)
+endif()
+
 if(FW_ENV MATCHES "-verbose$")
   list(APPEND FW_DEFS LOG_LEVEL_DEBUG)
 endif()

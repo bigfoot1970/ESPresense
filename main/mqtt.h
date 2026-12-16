@@ -3,6 +3,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <initializer_list>
 #include <string>
 
 #include "rssi.h"
@@ -49,6 +50,14 @@ bool sendSwitchDiscovery(const std::string& slug, const std::string& name, const
 bool sendNumberDiscovery(const std::string& name, const std::string& entityCategory);
 bool sendNumberDiscovery(const std::string& slug, const std::string& name, const std::string& entityCategory);
 bool sendLightDiscovery(const std::string& name, const std::string& entityCategory, bool rgb, bool rgbw);
+
+// Touch pads. slug is the topic (~/<slug>) and unique id suffix; name is only the display name.
+// Sensor with a measurement state class (graphs in HA).
+bool sendMeasurementSensorDiscovery(const std::string& slug, const std::string& name, const std::string& entityCategory);
+// Number with its own range; HA's default 1-100 would clamp touch thresholds.
+bool sendNumberDiscovery(const std::string& slug, const std::string& name, const std::string& entityCategory, float min, float max, float step);
+// HA event entity: payloads on ~/<slug> are {"event_type": "<one of eventTypes>"}, not retained.
+bool sendEventDiscovery(const std::string& slug, const std::string& name, std::initializer_list<const char*> eventTypes, const std::string& devClass);
 
 bool sendDeleteDiscovery(const std::string& domain, const std::string& name);
 
