@@ -90,6 +90,9 @@ bool cbHasAccepted = false;
 uint8_t cbChannel = 0;
 uint32_t cbDropStreak = 0;
 std::atomic<uint32_t> nReplies{0}, nFormatDrops{0}, nQueueDrops{0};
+// Why replies were unusable: legacy (non-HT) rate, 40 MHz, or anything else (rx error, length).
+std::atomic<uint32_t> nNonHt{0}, nHt40{0}, nOtherFmt{0};
+std::atomic<uint16_t> lastLen{0};
 
 bool isHt20(const wifi_pkt_rx_ctrl_t& rx) { return rx.sig_mode == 1U && rx.cwb == 0U; }
 
@@ -107,6 +110,12 @@ void csiRx(void*, wifi_csi_info_t* info) {
     if (!csi_is_own_ping_reply(info, filterCfg) || !retx.admit(*info)) return;
     nReplies.fetch_add(1, std::memory_order_relaxed);
 
+    lastLen.store(info->len, std::memory_order_relaxed);
+    if (info->rx_ctrl.sig_mode != 1U) {
+        nNonHt.fetch_add(1, std::memory_order_relaxed);
+    } else if (info->rx_ctrl.cwb != 0U) {
+        nHt40.fetch_add(1, std::memory_order_relaxed);
+    }
     bool ok = info->rx_ctrl.rx_state == 0U && isHt20(info->rx_ctrl) && info->buf != nullptr && info->len > 0 && (info->len % 2U) == 0U;
     if (ok && info->first_word_invalid) {
         // Usable only when the full-width layout tells which bins the invalid word covers.
@@ -119,6 +128,7 @@ void csiRx(void*, wifi_csi_info_t* info) {
         ok = n.valid() && n.len == HT20_CSI_LEN;
     }
     if (!ok) {
+        if (info->rx_ctrl.sig_mode == 1U && info->rx_ctrl.cwb == 0U) nOtherFmt.fetch_add(1, std::memory_order_relaxed);
         nFormatDrops.fetch_add(1, std::memory_order_relaxed);
         cbDropStreak++;
         return;
@@ -358,9 +368,23 @@ bool arm(Detection& e, Pinger& pinger, const esp_netif_ip_info_t& ip, uint32_t r
     return true;
 }
 
+// ESPectre's detector reads 20 MHz (HT20) frames only. An ESP32 station defaults to 20/40 MHz,
+// and an AP running 40 MHz then answers in HT40, which leaves nothing to read. Pin the station
+// to HT20 (ESPectre does the same); it only applies at association, so re-associate once.
+void pinHt20() {
+    wifi_bandwidth_t bw;
+    if (esp_wifi_get_bandwidth(WIFI_IF_STA, &bw) == ESP_OK && bw == WIFI_BW_HT20) return;
+    if (esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20) != ESP_OK) return;
+    if (Network::isOnline()) {
+        Log.println("CSI motion: re-associating at 20 MHz");
+        esp_wifi_disconnect();  // the loop's reconnect brings it back
+    }
+}
+
 void csiTask(void*) {
     auto* e = new (std::nothrow) Detection();
     Pinger pinger;
+    pinHt20();
     if (e) {
         esp_netif_ip_info_t armedIp{};
         bool armed = false;
@@ -438,6 +462,8 @@ bool parseOnOff(const std::string& s) {
 std::string fmtThreshold(float t) { return t > 0 ? Sprintf("%g", (double)t) : std::string("0"); }
 
 }  // namespace
+
+bool WantsHt20() { return enabled.load(); }
 
 void ConnectToWifi() {
     enabled = Settings::checkbox("csi_motion", false, "Wi-Fi CSI motion sensing (experimental; pings the gateway)");
@@ -543,6 +569,11 @@ void AddTelemetry(JsonDocument& doc) {
     if (s.ready) doc["csiSc"] = roundf(s.score * 1000) / 1000;
     doc["csiSt"] = !s.armed ? "off" : s.calibrating ? "cal" : s.ready ? "ok" : "fill";
     if (auto d = nFormatDrops.load()) doc["csiFmt"] = d;
+    if (nNonHt.load() || nHt40.load() || nOtherFmt.load())
+        doc["csiWhy"] = Sprintf("legacy %lu ht40 %lu other %lu len %u", (unsigned long)nNonHt.load(), (unsigned long)nHt40.load(),
+                                (unsigned long)nOtherFmt.load(), (unsigned)lastLen.load());
+    wifi_bandwidth_t bw;
+    if (esp_wifi_get_bandwidth(WIFI_IF_STA, &bw) == ESP_OK) doc["csiBw"] = bw == WIFI_BW_HT20 ? 20 : 40;
     if (auto d = nQueueDrops.load()) doc["csiQd"] = d;
     if (s.sendErrors) doc["csiTxErr"] = s.sendErrors;
     if (s.calFail) doc["csiCalFail"] = s.calFail;
@@ -560,6 +591,7 @@ bool SendDiscovery() { return true; }
 bool SendOnline() { return true; }
 bool Command(const std::string&, const std::string&, bool*) { return false; }
 void AddTelemetry(JsonDocument&) {}
+bool WantsHt20() { return false; }
 }  // namespace CsiMotion
 
 #endif

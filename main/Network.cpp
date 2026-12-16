@@ -1,3 +1,4 @@
+#include "CsiMotion.h"
 #include "LinkStats.h"
 #include "Network.h"
 
@@ -373,6 +374,7 @@ bool connect(int ethernetType, int ethernetWaitSeconds, int wifiWaitSeconds, con
     if (wifiStarted) esp_wifi_disconnect();
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &sta);
+    if (CsiMotion::WantsHt20()) esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);  // CSI reads 20 MHz frames only
     esp_netif_set_hostname(staNetif, hostName.c_str());
     if (!wifiStarted) {
         wifiStarted = true;  // before start, so an Ethernet address arriving now can stop it

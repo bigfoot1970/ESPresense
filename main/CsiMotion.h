@@ -16,4 +16,6 @@ bool SendOnline();     // retained readbacks of the settings
 // Sets *rediscover when the entity set changes (sensing switched on or off).
 bool Command(const std::string& command, const std::string& pay, bool* rediscover);
 void AddTelemetry(JsonDocument& doc);
+// True when the station should associate at 20 MHz (sensing on); Network::connect asks before connecting.
+bool WantsHt20();
 }  // namespace CsiMotion
