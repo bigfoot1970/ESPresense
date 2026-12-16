@@ -1,0 +1,70 @@
+# A plain ESPresense room node on ESPHome (classic ESP32, esp-idf).
+# Publishes the ESPresense MQTT topics, so ESPresense Companion and mqtt_room keep working.
+substitutions:
+  name: espresense-office
+  room: Office
+
+esphome:
+  name: ${name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # ESPresense's wifi_tx_power setting: here it is fixed at build time (re-flash to change).
+  output_power: 14dB
+
+mqtt:
+  broker: !secret mqtt_broker
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  # ESPresense entities reach HA through Companion / mqtt_room; ESPHome's own go through the API.
+  discovery: false
+  log_topic: null
+  # The espresense component sets will/birth to espresense/rooms/<room_id>/status.
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/bigfoot1970/espresense
+      ref: esphome-component
+      path: esphome/components
+    components: [espresense]
+
+esp32_ble_tracker:
+  scan_parameters:
+    # ESPresense listens passively, 60 of every 80 ms (ble75), leaving Wi-Fi a slot.
+    active: false
+    interval: 80ms
+    window: 60ms
+    continuous: true
+
+# The node's own iBeacon, so Companion can see the other nodes from here (major/minor come from
+# the chip id at boot, as in the ESPresense firmware).
+esp32_ble_beacon:
+  id: node_beacon
+  type: iBeacon
+  uuid: e5ca1ade-f007-ba11-0000-000000000000
+
+espresense:
+  room: ${room}
+  node_beacon: node_beacon
+  ble_allow: tile ibeacon
+  known_tile_seeds: !secret tile_seeds
+  max_distance: 16
+  absorption: 2.7
+  tx_ref_rssi: -59

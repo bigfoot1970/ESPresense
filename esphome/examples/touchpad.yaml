@@ -1,0 +1,116 @@
+# Rob's Touchpad board as an ESPresense node: ESPHome's own touch pads and Bedroom Touch event,
+# plus the espresense component. The pads reach HA through the API as before; the room reaches
+# ESPresense Companion over MQTT.
+substitutions:
+  name: touchpad
+  # Must differ from the existing roberts_bedroom ESPresense node.
+  room: Robert's Bedroom Touchpad
+
+esphome:
+  name: ${name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret touchpad_api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  output_power: 14dB  # ESPresense wifi_tx_power; re-flash to change
+
+mqtt:
+  broker: !secret mqtt_broker
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  discovery: false
+  log_topic: null
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/bigfoot1970/espresense
+      ref: esphome-component
+      path: esphome/components
+    components: [espresense]
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+    interval: 80ms
+    window: 60ms
+    continuous: true
+
+esp32_ble_beacon:
+  id: node_beacon
+  type: iBeacon
+  uuid: e5ca1ade-f007-ba11-0000-000000000000
+
+espresense:
+  room: ${room}
+  node_beacon: node_beacon
+  ble_allow: tile ibeacon
+  known_tile_seeds: !secret tile_seeds
+
+esp32_touch:
+  setup_mode: false
+
+binary_sensor:
+  - platform: esp32_touch
+    name: Desk Fan
+    pin: GPIO4
+    threshold: 950
+  - platform: esp32_touch
+    name: Air Cleaner
+    pin: GPIO13
+    threshold: 1000
+  - platform: esp32_touch
+    name: Kitchen Sink
+    pin: GPIO12
+    threshold: 1000
+  - platform: esp32_touch
+    name: Grow Cabinet
+    pin: GPIO14
+    threshold: 1100
+  - platform: esp32_touch
+    name: Printer Cam
+    pin: GPIO33
+    threshold: 1150
+  - platform: esp32_touch
+    name: Plant Cam
+    pin: GPIO32
+    threshold: 1100
+  - platform: esp32_touch
+    id: bedroom_touch_pad
+    pin: GPIO27
+    threshold: 800
+    internal: true
+    on_click:
+      - min_length: 50ms
+        max_length: 400ms
+        then:
+          - event.trigger:
+              id: bedroom_touch
+              event_type: short_touch
+      - min_length: 500ms
+        max_length: 5s
+        then:
+          - event.trigger:
+              id: bedroom_touch
+              event_type: long_touch
+
+event:
+  - platform: template
+    id: bedroom_touch
+    name: Bedroom Touch
+    event_types: [short_touch, long_touch]

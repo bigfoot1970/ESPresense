@@ -1,0 +1,561 @@
+#include "BleFingerprint.h"
+
+#include "esp_crc.h"
+
+#include <math.h>
+#include <cmath>
+using std::isnormal;
+#include <stdint.h>
+
+#include <algorithm>
+
+#include "BleFingerprintCollection.h"
+#include "BleUuids.h"
+#include "Logger.h"
+#include "TeltonikaEye.h"
+#include "defaults.h"
+// ESPHome port: mbedtls 4 (ESP-IDF 6) dropped mbedtls/aes.h; the ESP AES driver is in both 5.x and 6.x.
+#include "aes/esp_aes.h"
+#include "rssi.h"
+#include "string_utils.h"
+#include "util.h"
+#include "TileResolver.h"
+
+SemaphoreHandle_t BleFingerprint::fieldMutex = nullptr;
+
+
+void BleFingerprint::InitLocks() {
+    if (!fieldMutex) fieldMutex = xSemaphoreCreateRecursiveMutex();
+}
+
+BleFingerprint::BleFingerprint(const Ble::Advert *advertisedDevice) {
+    firstSeenMillis = millis();
+    address = advertisedDevice->getAddress();
+    raw = advertisedDevice->getRSSI();
+    rssiOffset = BleFingerprintCollection::rxOffsetRssi;
+    rssi = raw + rssiOffset;
+    dist = rssiToDistance(get1mRssi(), rssi, BleFingerprintCollection::absorption);
+    seenCount = 1;
+    fingerprintAddress();
+}
+
+void BleFingerprint::setInitial(const BleFingerprint &other) {
+    rssi = other.rssi;
+    rssiOffset = other.rssiOffset;
+    rssiVar = other.rssiVar;
+    dist = other.dist;
+    distVar = other.distVar;
+    raw = other.raw;
+    if (other.adaptivePercentileRSSI)
+        adaptivePercentileRSSI = std::unique_ptr<AdaptivePercentileRSSI>(new AdaptivePercentileRSSI(*other.adaptivePercentileRSSI));
+    else
+        adaptivePercentileRSSI.reset();
+}
+
+bool BleFingerprint::shouldHide(const std::string &s) {
+    if (BleFingerprintCollection::include.length() > 0 && !prefixExists(BleFingerprintCollection::include, s)) return true;
+    return (BleFingerprintCollection::exclude.length() > 0 && prefixExists(BleFingerprintCollection::exclude, s));
+}
+
+bool BleFingerprint::setId(const std::string &newId, short newIdType, const std::string &newName) {
+    FieldLock lock;  // recursive: the alias path re-enters
+    if (idType < 0 && newIdType < 0 && newIdType >= idType) return false;
+    if (idType > 0 && newIdType <= idType) return false;
+
+    ignore = newIdType < 0;
+    idType = newIdType;
+
+    DeviceConfig dc;
+    if (BleFingerprintCollection::FindDeviceConfig(newId, dc)) {
+        if (dc.calRssi != NO_RSSI)
+            calRssi = dc.calRssi;
+        if (!dc.alias.empty())
+            return setId(dc.alias, ID_TYPE_ALIAS, dc.name);
+        if (!dc.name.empty())
+            name = dc.name;
+    } else if (!newName.empty() && name != newName)
+        name = newName;
+
+    // Compute new allowQuery based on final newId (after alias recursion)
+    {
+        bool baseAllow = !ignore;
+        bool newQuery = false;
+        if (baseAllow) {
+            DeviceConfig dcCheck;
+            bool found = BleFingerprintCollection::FindDeviceConfig(newId, dcCheck);
+            if (!found) found = BleFingerprintCollection::FindDeviceConfigByAlias(newId, dcCheck);
+            if (found && dcCheck.allowConnect) {
+                newQuery = true;
+            } else {
+                newQuery = !BleFingerprintCollection::query.empty() && prefixExists(BleFingerprintCollection::query, newId);
+            }
+        }
+        if (newQuery != allowQuery) {
+            allowQuery = newQuery;
+            if (allowQuery) {
+                qryAttempts = 0;
+                if (rssi < -80) {
+                    qryDelayMillis = 30000;
+                    lastQryMillis = millis();
+                } else if (rssi < -70) {
+                    qryDelayMillis = 5000;
+                    lastQryMillis = millis();
+                }
+            }
+        }
+    }
+
+    if (id != newId) {
+        bool newHidden = shouldHide(newId);
+        countable = !ignore && !hidden && !BleFingerprintCollection::countIds.empty() && prefixExists(BleFingerprintCollection::countIds, newId);
+        hidden = newHidden;
+        added = false;
+        auto timeSlot = calculateTimeSlot();
+        uint64_t baseInterval = (uint64_t)BleFingerprintCollection::skipMs;
+        uint64_t offset_ms = ((uint64_t)timeSlot * (baseInterval / MAX_TIME_SLOTS));
+        uint64_t now_ms = getNowMs();
+        uint64_t current_interval_start = baseInterval ? (now_ms / baseInterval) * baseInterval : now_ms;
+        nextReportMs = current_interval_start + offset_ms;
+        id = newId;
+        isNode = startsWith(newId, "node:");
+    }
+
+    return true;
+}
+
+const std::string BleFingerprint::getMac() const {
+    const auto *nativeAddress = address.val;
+    return Sprintf("%02x%02x%02x%02x%02x%02x", nativeAddress[5], nativeAddress[4], nativeAddress[3], nativeAddress[2], nativeAddress[1], nativeAddress[0]);
+}
+
+const int BleFingerprint::get1mRssi() const {
+    if (calRssi != NO_RSSI) return calRssi;
+    if (bcnRssi != NO_RSSI) return bcnRssi;
+    if (mdRssi != NO_RSSI) return mdRssi;
+    if (asRssi != NO_RSSI) return asRssi;
+    return BleFingerprintCollection::rxRefRssi + DEFAULT_TX;
+}
+
+void BleFingerprint::fingerprint(const Ble::Advert *advertisedDevice) {
+    if (advertisedDevice->haveName()) {
+        const std::string name = advertisedDevice->getName();
+        if (!name.empty()) setId(std::string("name:") + kebabify(name), ID_TYPE_NAME, name);
+    }
+
+    if (advertisedDevice->getAdvType() > 0)
+        connectable = true;
+
+    size_t serviceAdvCount = advertisedDevice->getServiceUUIDCount();
+    size_t serviceDataCount = advertisedDevice->getServiceDataCount();
+    bool haveTxPower = advertisedDevice->haveTXPower();
+    int8_t txPower = advertisedDevice->getTXPower();
+
+    if (serviceAdvCount > 0) fingerprintServiceAdvertisements(advertisedDevice, serviceAdvCount, haveTxPower, txPower);
+    if (serviceDataCount > 0) fingerprintServiceData(advertisedDevice, serviceDataCount, haveTxPower, txPower);
+    if (advertisedDevice->haveManufacturerData()) fingerprintManufactureData(advertisedDevice, haveTxPower, txPower);
+}
+
+static int bt_encrypt_be(const uint8_t *key, const uint8_t *plaintext, uint8_t *enc_data) {
+    esp_aes_context ctx;
+    esp_aes_init(&ctx);
+    int rc = esp_aes_setkey(&ctx, key, 128);
+    if (rc == 0) rc = esp_aes_crypt_ecb(&ctx, 1 /* ESP_AES_ENCRYPT */, plaintext, enc_data);
+    esp_aes_free(&ctx);
+    return rc == 0 ? 0 : BLE_HS_EUNKNOWN;
+}
+
+// Was a Resolvable Private Address generated from this IRK? (BLE Core spec RPA resolution)
+static bool ble_ll_resolv_rpa(const uint8_t *rpa, const uint8_t *irk) {
+    uint8_t key[16], plain[16] = {0}, cipher[16];
+    memcpy(key, irk, 16);
+    plain[15] = rpa[3];
+    plain[14] = rpa[4];
+    plain[13] = rpa[5];
+    bt_encrypt_be(key, plain, cipher);
+    return !(cipher[15] != rpa[0] || cipher[14] != rpa[1] || cipher[13] != rpa[2]);
+}
+
+void BleFingerprint::fingerprintAddress() {
+    auto mac = getMac();
+    if (!BleFingerprintCollection::knownMacs.empty() && prefixExists(BleFingerprintCollection::knownMacs, mac))
+        setId("known:" + mac, ID_TYPE_KNOWN_MAC);
+    else {
+        switch (address.type) {
+            case BLE_ADDR_PUBLIC:
+            case BLE_ADDR_PUBLIC_ID:
+                setId(mac, ID_TYPE_PUBLIC_MAC);
+                break;
+            case BLE_ADDR_RANDOM:
+            case BLE_ADDR_RANDOM_ID: {
+                const auto *naddress = address.val;
+                if ((naddress[5] & 0xc0) == 0xc0)
+                    setId(mac, ID_TYPE_RAND_STATIC_MAC);
+                else {
+                    const auto &knownIrks = BleFingerprintCollection::irks;
+                    auto it = std::find_if(knownIrks.begin(), knownIrks.end(), [naddress](uint8_t *irk) { return ble_ll_resolv_rpa(naddress, irk); });
+                    if (it != knownIrks.end()) {
+                        setId(std::string("irk:") + hexStr(*it, 16), ID_TYPE_KNOWN_IRK);
+                        break;
+                    }
+                    setId(mac, ID_TYPE_RAND_MAC);
+                }
+                break;
+            }
+            default:
+                setId(mac, ID_TYPE_RAND_MAC);
+                break;
+        }
+    }
+}
+
+void BleFingerprint::fingerprintServiceAdvertisements(const Ble::Advert *advertisedDevice, size_t serviceAdvCount, bool haveTxPower, int8_t txPower) {
+    for (size_t i = 0; i < serviceAdvCount; i++) {
+        auto uuid = advertisedDevice->getServiceUUID(i);
+#ifdef VERBOSE
+        Log.printf("Verbose | %s | %-58s%.1fdBm AD: %s\n", getMac().c_str(), getId().c_str(), rssi, Ble::uuidStr(uuid).c_str());
+#endif
+        if (Ble::uuidEq(uuid, tileUUID)) {
+            asRssi = BleFingerprintCollection::rxRefRssi + TILE_TX;
+            // Rotating-MAC Tiles: match the rolling privateId against configured seeds.
+            if (idType < ID_TYPE_KNOWN_TILE && TileResolver::KeyCount()) {
+                for (size_t j = 0; j < advertisedDevice->getServiceDataCount(); j++) {
+                    if (!Ble::uuidEq(advertisedDevice->getServiceDataUUID(j), tileUUID)) continue;
+                    std::string sd = advertisedDevice->getServiceData(j);
+                    const char *tname = TileResolver::Resolve(reinterpret_cast<const uint8_t *>(sd.data()), sd.size(), millis());
+                    if (tname) {
+                        if (setId(std::string("tile:") + tname, ID_TYPE_KNOWN_TILE))
+                            Log.printf("Tile %s resolved at %s (ctr search total %u)\n", tname, getMac().c_str(), (unsigned)TileResolver::FullSearches());
+                        return;
+                    }
+                }
+            }
+            setId("tile:" + getMac(), ID_TYPE_TILE);
+            return;
+        } else if (Ble::uuidEq(uuid, sonosUUID)) {
+            asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("sonos:" + getMac(), ID_TYPE_SONOS);
+            return;
+        } else if (Ble::uuidEq(uuid, oneKeyUUID)) {
+            // Its iBeacon frame (UUID not tag-specific, rssi@1m bogus -120 dBm) is ignored; key by MAC and use the default 1 m reference.
+            bcnRssi = NO_RSSI;
+            setId("onekey:" + getMac(), ID_TYPE_ONEKEY);
+            return;
+        } else if (Ble::uuidEq(uuid, itagUUID)) {
+            asRssi = BleFingerprintCollection::rxRefRssi + (haveTxPower ? txPower : ITAG_TX);
+            setId("itag:" + getMac(), ID_TYPE_ITAG);
+            return;
+        } else if (Ble::uuidEq(uuid, trackrUUID)) {
+            asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("trackr:" + getMac(), ID_TYPE_TRACKR);
+            return;
+        } else if (Ble::uuidEq(uuid, tractiveUUID)) {
+            asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("tractive:" + getMac(), ID_TYPE_TRACTIVE);
+            return;
+        } else if (Ble::uuidEq(uuid, vanmoofUUID)) {
+            asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("vanmoof:" + getMac(), ID_TYPE_VANMOOF);
+            return;
+        } else if (Ble::uuidEq(uuid, meaterService)) {
+            asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("meater:" + getMac(), ID_TYPE_MEATER);
+            return;
+        } else if (Ble::uuidEq(uuid, nutUUID)) {
+            asRssi = BleFingerprintCollection::rxRefRssi + (haveTxPower ? txPower : NUT_TX);
+            setId("nut:" + getMac(), ID_TYPE_NUT);
+            return;
+        } else if (Ble::uuidEq(uuid, miFloraUUID)) {
+            asRssi = BleFingerprintCollection::rxRefRssi + (haveTxPower ? txPower : FLORA_TX);
+            setId("flora:" + getMac(), ID_TYPE_FLORA);
+            return;
+        } else if (Ble::uuidEq(uuid, dexaUUID)) {
+            asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("dexa:" + getMac(), ID_TYPE_DEXA);
+            return;
+        }
+    }
+
+    std::string fingerprint = "ad:";
+    asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+    for (size_t i = 0; i < serviceAdvCount; i++)
+        fingerprint += Ble::uuidStr(advertisedDevice->getServiceUUID(i));
+    if (haveTxPower) fingerprint += toStr(-txPower);
+    setId(fingerprint, ID_TYPE_AD);
+}
+
+void BleFingerprint::fingerprintServiceData(const Ble::Advert *advertisedDevice, size_t serviceDataCount, bool haveTxPower, int8_t txPower) {
+    asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+    std::string fingerprint = "";
+    for (size_t i = 0; i < serviceDataCount; i++) {
+        auto uuid = advertisedDevice->getServiceDataUUID(i);
+        std::string strServiceData = advertisedDevice->getServiceData(i);
+#ifdef VERBOSE
+        Log.printf("Verbose | %s | %-58s%.1fdBm SD: %s/%s\n", getMac().c_str(), getId().c_str(), rssi, Ble::uuidStr(uuid).c_str(), hexStr(strServiceData).c_str());
+#endif
+        if (Ble::uuidEq(uuid, exposureUUID)) {  // found COVID-19 exposure tracker
+            bcnRssi = BleFingerprintCollection::rxRefRssi + EXPOSURE_TX;
+            setId("exp:" + toStr((unsigned)strServiceData.length()), ID_TYPE_EXPOSURE);
+        } else if (Ble::uuidEq(uuid, smartTagUUID)) {  // found Samsung smart tag
+            asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("smarttag:" + toStr((unsigned)strServiceData.length()), ID_TYPE_SMARTTAG);
+        } else if (Ble::uuidEq(uuid, miThermUUID)) {
+            asRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            if (strServiceData.length() == 15) {  // custom format
+                auto serviceData = strServiceData.c_str();
+                int16_t t;
+                uint16_t h, v;
+                memcpy(&t, serviceData + 6, 2);
+                memcpy(&h, serviceData + 8, 2);
+                memcpy(&v, serviceData + 10, 2);
+                temp = float(t) / 100.0f;
+                humidity = float(h) / 100.0f;
+                mv = v;
+                battery = serviceData[12];
+                setId("miTherm:" + getMac(), ID_TYPE_MITHERM);
+            } else if (strServiceData.length() == 13) {  // format atc1441
+                auto serviceData = strServiceData.c_str();
+                int16_t x = (serviceData[6] << 8) | (uint8_t)serviceData[7];
+                temp = float(x) / 10.0f;
+                humidity = (uint8_t)serviceData[8];
+                mv = x = ((uint8_t)serviceData[10] << 8) | (uint8_t)serviceData[11];
+                battery = serviceData[9];
+                setId("miTherm:" + getMac(), ID_TYPE_MITHERM);
+            }
+        } else if (Ble::uuidEq(uuid, eddystoneUUID) && strServiceData.length() > 0) {
+            const auto *d = (const uint8_t *)strServiceData.data();
+            if (d[0] == 0x10 && strServiceData.length() >= 2 && strServiceData.length() <= 18) {  // URL frame
+                bcnRssi = eddystone1mRssi((int8_t)d[1]);
+            } else if (d[0] == 0x20 && strServiceData.length() >= 6) {  // TLM frame
+                mv = (d[2] << 8) | d[3];
+                temp = (int8_t)d[4] + d[5] / 256.0f;
+            } else if (d[0] == 0x00 && strServiceData.length() >= 18) {  // UID frame
+                bcnRssi = eddystone1mRssi((int8_t)d[1]);
+                setId(Sprintf("eddy:%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x-%02x%02x%02x%02x%02x%02x",
+                              d[2], d[3], d[4], d[5], d[6], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17]),
+                      ID_TYPE_EBEACON);
+            }
+        } else {
+            fingerprint += Ble::uuidStr(uuid);
+        }
+    }
+    if (!fingerprint.empty()) {
+        if (haveTxPower) fingerprint += toStr(-txPower);
+        setId("sd:" + fingerprint, ID_TYPE_SD);
+    }
+}
+
+// Beacon payload (iBeacon and AltBeacon share the layout after the 4-byte prefix):
+// [4..19] uuid big-endian, [20..21] major, [22..23] minor, [24] rssi@1m.
+static std::string beaconUuid(const uint8_t *d) {
+    return Sprintf("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                   d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
+}
+
+void BleFingerprint::fingerprintManufactureData(const Ble::Advert *advertisedDevice, bool haveTxPower, int8_t txPower) {
+    std::string strManufacturerData = advertisedDevice->getManufacturerData();
+#ifdef VERBOSE
+    Log.printf("Verbose | %s | %-58s%.1fdBm MD: %s\n", getMac().c_str(), getId().c_str(), rssi, hexStr(strManufacturerData).c_str());
+#endif
+    if (strManufacturerData.length() >= 2) {
+        const auto *d = (const uint8_t *)strManufacturerData.data();
+        std::string manuf = Sprintf("%02x%02x", d[1], d[0]);
+        if (manuf == "089a") teltonikaEye(strManufacturerData);  // telemetry only; id falls through to md:
+
+        if (manuf == "004c")  // Apple
+        {
+            if (strManufacturerData.length() == 25 && d[2] == 0x02 && d[3] == 0x15 && idType == ID_TYPE_ONEKEY) {
+                bcnRssi = NO_RSSI;  // ONE-KEY tag: ignore its iBeacon identity and bogus rssi@1m (see service UUID branch)
+            } else if (strManufacturerData.length() == 25 && d[2] == 0x02 && d[3] == 0x15) {
+                bcnRssi = (int8_t)d[24];
+                unsigned major = (d[20] << 8) | d[21], minor = (d[22] << 8) | d[23];
+                if (setId(Sprintf("iBeacon:%s-%u-%u", beaconUuid(d).c_str(), major, minor), bcnRssi != 3 ? ID_TYPE_IBEACON : ID_TYPE_ECHO_LOST) && bcnRssi != 3) {
+                    bcnCrc = esp_crc16_le(0, d + 4, 16);
+                    hasBcnUuid = true;
+                }
+            } else if (strManufacturerData.length() >= 4 && d[2] == 0x10) {
+                std::string pid = Sprintf("apple:%02x%02x:%u", d[2], d[3], (unsigned)strManufacturerData.length());
+                if (haveTxPower) pid += toStr(-txPower);
+                setId(pid, ID_TYPE_APPLE_NEARBY);
+                mdRssi = BleFingerprintCollection::rxRefRssi + APPLE_TX;
+            } else if (strManufacturerData.length() >= 4 && d[2] == 0x12 && strManufacturerData.length() == 29) {
+                setId("apple:findmy", ID_TYPE_FINDMY);
+                mdRssi = BleFingerprintCollection::rxRefRssi + APPLE_TX;
+            } else if (strManufacturerData.length() >= 4) {
+                std::string pid = Sprintf("apple:%02x%02x:%u", d[2], d[3], (unsigned)strManufacturerData.length());
+                if (haveTxPower) pid += toStr(-txPower);
+                setId(pid, ID_TYPE_MISC_APPLE);
+                mdRssi = BleFingerprintCollection::rxRefRssi + APPLE_TX;
+            }
+        } else if (manuf == "05a7")  // Sonos
+        {
+            mdRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("sonos:" + getMac(), ID_TYPE_SONOS);
+        } else if (manuf == "0087")  // Garmin
+        {
+            mdRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("garmin:" + getMac(), ID_TYPE_GARMIN);
+        } else if (manuf == "094f")  // MikroTik tags (TG-BT5) in their native format
+        {
+            mdRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("mikrotik:" + getMac(), ID_TYPE_MIKROTIK);
+        } else if (manuf == "4d4b")  // iTrack
+        {
+            mdRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("iTrack:" + getMac(), ID_TYPE_ITRACK);
+        } else if (manuf == "0157")  // Mi-fit
+        {
+            mdRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("mifit:" + getMac(), ID_TYPE_MIFIT);
+        } else if (manuf == "0006" && strManufacturerData.length() == 29)  // microsoft
+        {
+            mdRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId(Sprintf("msft:cdp:%02x%02x", d[3], d[5]), ID_TYPE_MSFT);
+        } else if (manuf == "0075")  // samsung
+        {
+            mdRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            setId("samsung:" + getMac(), ID_TYPE_MISC);
+        } else if (manuf == "beac" && strManufacturerData.length() == 26) {
+            unsigned major = (d[20] << 8) | d[21], minor = (d[22] << 8) | d[23];
+            setId(Sprintf("altBeacon:%s-%u-%u", beaconUuid(d).c_str(), major, minor), ID_TYPE_ABEACON);
+            bcnRssi = (int8_t)d[24];
+        } else if (manuf != "0000") {
+            mdRssi = haveTxPower ? BleFingerprintCollection::rxRefRssi + txPower : NO_RSSI;
+            std::string fingerprint = Sprintf("md:%s:%u", manuf.c_str(), (unsigned)strManufacturerData.length());
+            if (haveTxPower) fingerprint += toStr(-txPower);
+            setId(fingerprint, ID_TYPE_MD);
+        }
+    }
+}
+
+void BleFingerprint::teltonikaEye(const std::string &manufacturerData) {
+    TeltonikaEye e;
+    if (!parseTeltonikaEye((const uint8_t *)manufacturerData.data(), manufacturerData.size(), e)) return;
+    lowBattery = e.lowBattery;
+    if (e.hasVoltage) mv = e.mv;
+    if (e.hasTemp) temp = e.temp;
+    if (e.hasHumidity) humidity = e.humidity;
+}
+
+bool BleFingerprint::seen(const Ble::Advert *advertisedDevice) {
+    lastSeenMillis = millis();
+    reported = false;
+    seenCount++;
+    fingerprint(advertisedDevice);
+    if (ignore || hidden) return false;
+
+    raw = advertisedDevice->getRSSI();
+    if (!adaptivePercentileRSSI)
+        adaptivePercentileRSSI = std::unique_ptr<AdaptivePercentileRSSI>(
+            new AdaptivePercentileRSSI((uint32_t)BleFingerprintCollection::rssiWindowMs));
+    // Applied here, not from the MQTT task: a resize there would free the buffer under this task.
+    adaptivePercentileRSSI->setTimeWindow((uint32_t)BleFingerprintCollection::rssiWindowMs);
+    // The window holds raw RSSI and the current receiver offset is added on the way out, so
+    // changing rx_offset_rssi moves the whole window at once instead of mixing two calibrations
+    // until it refills. A constant shift doesn't change the fenced mean or the variance.
+    int8_t offset = BleFingerprintCollection::rxOffsetRssi;
+    rssiOffset = offset;
+    adaptivePercentileRSSI->addMeasurement(raw);
+    rssi = adaptivePercentileRSSI->getMedianIQR() + offset;
+    rssiVar = adaptivePercentileRSSI->getRSSIVariance();
+    dist = rssiToDistance(get1mRssi(), rssi, BleFingerprintCollection::absorption);
+    // Raw samples against the reference shifted by the offset: the same distances as
+    // normalized samples against the reference.
+    distVar = adaptivePercentileRSSI->getDistanceVariance(get1mRssi() - offset, BleFingerprintCollection::absorption);
+
+    if (!added) {
+        added = true;
+        return true;
+    }
+    return false;
+}
+
+bool BleFingerprint::fill(JsonObject *doc) {
+    FieldLock lock;
+    (*doc)["mac"] = getMac();
+    (*doc)["id"] = id;
+    if (!name.empty()) (*doc)["name"] = name;
+
+    auto refRssi = get1mRssi();
+    if (refRssi > NO_RSSI) (*doc)["rssi@1m"] = refRssi;
+    if (rssi > NO_RSSI && (isnormal(rssi) || rssi == 0)) (*doc)["rssi"] = serialized(toStr(rssi));
+    // rssi is corrected by rx_offset_rssi; rawRssi is the same smoothed reading before it.
+    if (rssi > NO_RSSI && (isnormal(rssi) || rssi == 0)) (*doc)["rawRssi"] = serialized(toStr(rssi - rssiOffset));
+    if (isnormal(rssiVar)) (*doc)["rssiVar"] = serialized(toStr(rssiVar));
+
+    if (isnormal(dist) || dist == 0) (*doc)["distance"] = serialized(toStr(dist));
+    if (isnormal(distVar) || distVar == 0) (*doc)["var"] = serialized(toStr(distVar));
+    if (close) (*doc)["close"] = true;
+
+    (*doc)["int"] = (millis() - firstSeenMillis) / seenCount;
+
+    if (mv) (*doc)["mV"] = mv;
+    if (battery != 0xFF) (*doc)["batt"] = battery;
+    if (lowBattery >= 0) (*doc)["lowBatt"] = lowBattery;
+    if (temp) (*doc)["temp"] = serialized(toStr(temp));
+    if (humidity) (*doc)["rh"] = serialized(toStr(humidity));
+    return true;
+}
+
+uint8_t BleFingerprint::calculateTimeSlot() {
+    if (id.empty()) return 0;
+    uint32_t hash = 5381;  // djb2
+    for (size_t i = 0; i < id.length(); i++)
+        hash = ((hash << 5) + hash) + id[i];
+    return hash % MAX_TIME_SLOTS;
+}
+
+bool BleFingerprint::report(JsonObject *doc) {
+    if (ignore || idType <= ID_TYPE_RAND_MAC || hidden) return false;
+    if (reported) return false;
+
+    auto maxDistance = BleFingerprintCollection::maxDistance;
+    if (maxDistance > 0 && dist > maxDistance && !isNode)
+        return false;
+
+    uint64_t now_ms = getNowMs();
+
+    if (now_ms < nextReportMs) {
+        auto movement = fabsf(dist - lastReported);
+        auto skipDistance = BleFingerprintCollection::skipDistance;
+        if (skipDistance <= 0.0f || movement < skipDistance) return false;
+
+        int64_t rounded_log2 = log2f(roundf(powf(2.0f, movement / skipDistance)));
+        uint64_t earlyReportMs = (uint64_t)BleFingerprintCollection::skipMs / std::max((int64_t)2, std::min((int64_t)BleFingerprintCollection::maxDivisor, (int64_t)BleFingerprintCollection::maxDivisor - rounded_log2));
+        if (now_ms < nextReportMs - earlyReportMs)
+            return false;
+
+        lastReported = dist;
+    }
+
+    if (!fill(doc)) return false;
+    auto skipMs = (uint64_t)BleFingerprintCollection::skipMs;
+    nextReportMs = now_ms + (skipMs ? (skipMs - (now_ms % skipMs)) % skipMs : 0);
+    lastReported = dist;
+    reported = true;
+    return true;
+}
+
+bool BleFingerprint::shouldCount() {
+    // rssi is normalized already: comparing it with thresholds shifted by rxAdjRssi applied the
+    // adjustment twice, so an S3 (+20 by default) needed a raw reading above 0 dBm to be close.
+    bool nowClose = nextClose(close, rssi);
+    if (nowClose != close) {
+        BleFingerprintCollection::Close(this, nowClose);
+        close = nowClose;
+    }
+
+    bool prevCounting = counting;
+    if (ignore || !countable)
+        counting = false;
+    else if (getMsSinceLastSeen() > BleFingerprintCollection::countMs)
+        counting = false;
+    else if (counting && dist > BleFingerprintCollection::countExit)
+        counting = false;
+    else if (!counting && dist <= BleFingerprintCollection::countEnter)
+        counting = true;
+
+    if (prevCounting != counting) BleFingerprintCollection::Count(this, counting);
+    return counting;
+}
+
+void BleFingerprint::expire() { lastSeenMillis = 0; }
