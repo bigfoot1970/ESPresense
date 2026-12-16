@@ -57,6 +57,7 @@ namespace {
 using namespace espectre;
 
 constexpr uint32_t kPpsMin = 10, kPpsMax = 100, kPpsDefault = 100;  // 100 = ESPectre's validated rate
+constexpr uint32_t kMinOccMin = 30, kMinOccMax = 100, kMinOccDefault = 70;  // 70 = ESPectre's floor
 constexpr uint32_t kDropStreakReset = 8;       // ESPectre's DETECTOR_RESET_DROP_STREAK
 constexpr UBaseType_t kQueueLen = 20;
 constexpr uint32_t kTaskStack = 4608;
@@ -65,6 +66,7 @@ constexpr int kIcmpTos = 46 << 2;              // DSCP EF, as ESPectre: asks WMM
 // ---- settings (written by the MQTT task, read by csiTask) ----
 std::atomic<bool> enabled{false};
 std::atomic<uint32_t> pps{kPpsDefault};
+std::atomic<uint32_t> minOcc{kMinOccDefault};
 std::atomic<float> thresholdSetting{0};  // 0 = calibrate at start
 std::atomic<uint32_t> settingsGen{0};    // bumped on any change csiTask has to apply
 std::atomic<bool> recalibrate{false};
@@ -219,7 +221,7 @@ struct Detection {
     Engine engine;
     uint32_t lastSlots = 0;
 
-    bool configure(uint32_t rate) { return engine.configure(rate); }
+    bool configure(uint32_t rate, uint32_t occ) { return engine.configure(rate, (uint8_t)occ); }
 
     void applyThreshold() {
         const float t = thresholdSetting.load();
@@ -339,13 +341,13 @@ void disarm(Pinger& pinger) {
     });
 }
 
-bool arm(Detection& e, Pinger& pinger, const esp_netif_ip_info_t& ip, uint32_t rate) {
+bool arm(Detection& e, Pinger& pinger, const esp_netif_ip_info_t& ip, uint32_t rate, uint32_t occ) {
     CsiPingFilterConfig cfg;
     if (esp_wifi_get_mac(WIFI_IF_STA, cfg.local_mac) != ESP_OK) return false;
     cfg.local_ip = ip.ip.addr;
     cfg.gateway_ip = ip.gw.addr;
     cfg.icmp_identifier = (uint16_t)(esp_random() | 1);
-    if (!e.configure(rate)) {
+    if (!e.configure(rate, occ)) {
         Log.println("CSI motion: out of memory for the detector");
         return false;
     }
@@ -410,7 +412,7 @@ void csiTask(void*) {
     if (e) {
         esp_netif_ip_info_t armedIp{};
         bool armed = false;
-        uint32_t armedRate = 0, seenGen = settingsGen.load();
+        uint32_t armedRate = 0, armedOcc = 0, seenGen = settingsGen.load();
         int64_t nextSend = 0, nextCheck = 0, retryAt = 0;
         while (enabled.load()) {
             const int64_t now = esp_timer_get_time();
@@ -420,16 +422,18 @@ void csiTask(void*) {
                 esp_netif_ip_info_t ip;
                 const bool up = staAddress(ip);
                 const uint32_t rate = std::clamp<uint32_t>(pps.load(), kPpsMin, kPpsMax);
-                const bool moved = armed && (!up || ip.ip.addr != armedIp.ip.addr || ip.gw.addr != armedIp.gw.addr || rate != armedRate);
+                const uint32_t occ = std::clamp<uint32_t>(minOcc.load(), kMinOccMin, kMinOccMax);
+                const bool moved = armed && (!up || ip.ip.addr != armedIp.ip.addr || ip.gw.addr != armedIp.gw.addr || rate != armedRate || occ != armedOcc);
                 if (moved) {
                     disarm(pinger);
                     armed = false;
                 }
                 if (!armed && up && now >= retryAt) {
-                    armed = arm(*e, pinger, ip, rate);
+                    armed = arm(*e, pinger, ip, rate, occ);
                     if (armed) {
                         armedIp = ip;
                         armedRate = rate;
+                        armedOcc = occ;
                         nextSend = now;
                     } else {
                         disarm(pinger);
@@ -490,6 +494,7 @@ bool WantsHt20() { return enabled.load(); }
 void ConnectToWifi() {
     enabled = Settings::checkbox("csi_motion", false, "Wi-Fi CSI motion sensing (experimental; pings the gateway)");
     pps = (uint32_t)Settings::integer("csi_pps", kPpsMin, kPpsMax, kPpsDefault, "CSI ping rate per second (10-100)");
+    minOcc = (uint32_t)Settings::integer("csi_min_occ", kMinOccMin, kMinOccMax, kMinOccDefault, "CSI minimum slot fill % before detecting (30-100, ESPectre 70)");
     float t = Settings::floating("csi_threshold", 0, 1, 0, "CSI motion threshold 0-1 (0 = calibrate after start)");
     thresholdSetting = (t > 0 && t < 1) ? t : 0;
 }
@@ -528,6 +533,7 @@ bool SendOnline() {
     motionPublished = false;  // republish the retained state too
     return pub((roomsTopic + "/csi_sensing").c_str(), 0, true, enabled.load() ? "ON" : "OFF")
         && pub((roomsTopic + "/csi_pps").c_str(), 0, true, toStr((unsigned long)pps.load()).c_str())
+        && pub((roomsTopic + "/csi_min_occ").c_str(), 0, true, toStr((unsigned long)minOcc.load()).c_str())
         && pub((roomsTopic + "/csi_threshold").c_str(), 0, true, fmtThreshold(thresholdSetting.load()).c_str());
 }
 
@@ -552,6 +558,14 @@ bool Command(const std::string& command, const std::string& pay, bool* rediscove
         uint32_t r = (uint32_t)std::clamp<long>(v, kPpsMin, kPpsMax);
         pps = r;
         Settings::spurt("/csi_pps", toStr((unsigned long)r));
+        settingsGen++;
+        return true;
+    }
+    if (command == "csi_min_occ") {
+        long v = pay.empty() ? (long)kMinOccDefault : strtol(pay.c_str(), nullptr, 10);
+        uint32_t r = (uint32_t)std::clamp<long>(v, kMinOccMin, kMinOccMax);
+        minOcc = r;
+        Settings::spurt("/csi_min_occ", toStr((unsigned long)r));
         settingsGen++;
         return true;
     }
@@ -587,6 +601,7 @@ void AddTelemetry(JsonDocument& doc) {
     teleSlots = s.slots;
     teleSent = s.sent;
     doc["csiOcc"] = s.windowSlots ? (100 * s.occupancy + s.windowSlots / 2) / s.windowSlots : 0;
+    if (minOcc.load() != kMinOccDefault) doc["csiMinOcc"] = minOcc.load();
     doc["csiThr"] = roundf(s.threshold * 1000) / 1000;
     if (s.ready) doc["csiSc"] = roundf(s.score * 1000) / 1000;
     doc["csiSt"] = !s.armed ? "off" : s.calibrating ? "cal" : s.ready ? "ok" : "fill";

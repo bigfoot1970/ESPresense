@@ -27,8 +27,9 @@ class Engine {
 
     ~Engine() { delete detector_; }
 
-    // (Re)build for a ping rate. False when out of memory.
-    bool configure(uint32_t pps) {
+    // (Re)build for a ping rate. minOccPct: share of a window's slots that must hold a frame
+    // before the detector counts as ready (ESPectre: 70). False when out of memory.
+    bool configure(uint32_t pps, uint8_t minOccPct = 70) {
         delete detector_;
         detector_ = nullptr;
         if (!sampler_.configure(pps, kWindowMs)) return false;
@@ -37,7 +38,10 @@ class Engine {
         // ESPectre runtime defaults: Hampel on (window 7, 5 MAD), low-pass off.
         detector_->configure_lowpass(false);
         detector_->configure_hampel(true);
-        detector_->set_minimum_valid_samples((uint16_t)sampler_.minimum_valid_slots());
+        const uint32_t slots = sampler_.window_slots();
+        const uint32_t pct = std::min<uint32_t>(std::max<uint32_t>(minOccPct, 30U), 100U);
+        minValid_ = std::max<uint32_t>(1U, (slots * pct + 99U) / 100U);
+        detector_->set_minimum_valid_samples((uint16_t)minValid_);
         cadence_.set_window_size_ms(kWindowMs);
         cadence_.reset();
         havePending_ = calibrating_ = false;
@@ -107,6 +111,7 @@ class Engine {
     float threshold() const { return detector_->get_threshold(); }
     uint32_t occupancy() const { return sampler_.occupancy_slots(); }
     uint32_t windowSlots() const { return sampler_.window_slots(); }
+    uint32_t minValidSlots() const { return minValid_; }
     uint32_t pps() const { return sampler_.target_pps(); }
     uint32_t slotsProcessed() const { return slots_; }
 
@@ -119,6 +124,7 @@ class Engine {
     bool calibrating_ = false;
     CalResult calResult_ = CalResult::None;
     bool havePending_ = false;
+    uint32_t minValid_ = 0;
     int8_t pendingCsi_[espectre::HT20_CSI_LEN] = {};
     uint32_t pendingTs_ = 0;
     int8_t pendingRssi_ = 0;

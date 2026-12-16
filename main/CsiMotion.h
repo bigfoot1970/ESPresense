@@ -12,7 +12,8 @@ void ConnectToWifi();  // registers settings; starts sensing when enabled
 void Loop();           // publishes state changes (loop task)
 bool SendDiscovery();
 bool SendOnline();     // retained readbacks of the settings
-// csi_motion (ON/OFF), csi_pps, csi_threshold (0 = calibrate), csi_recalibrate.
+// csi_motion (ON/OFF), csi_pps, csi_min_occ (30-100 % slot fill, default 70), csi_threshold
+// (0 = calibrate), csi_recalibrate.
 // Sets *rediscover when the entity set changes (sensing switched on or off).
 bool Command(const std::string& command, const std::string& pay, bool* rediscover);
 void AddTelemetry(JsonDocument& doc);

@@ -19,6 +19,7 @@ struct Feed {
     uint32_t seed = 12345;
     uint32_t evaluations = 0;
     bool sawMotion = false;
+    uint32_t holeEvery = 0, n = 0;  // drop 2 of every holeEvery frames (5 -> 60% slot fill)
     CsiMotion::Engine::CalResult lastCal = CsiMotion::Engine::CalResult::None;
 
     int noise() {  // -1..1
@@ -28,6 +29,10 @@ struct Feed {
 
     // One frame: 64 bins of I/Q. moving: each bin's amplitude swings with its own phase.
     void frame(bool moving, bool reset = false) {
+        if (holeEvery && (n++ % holeEvery) < 2) {  // reply lost: the slot stays empty
+            rxTs += 1000000 / pps;
+            return;
+        }
         int8_t csi[espectre::HT20_CSI_LEN];
         const double t = rxTs / 1e6;
         for (int k = 0; k < 64; k++) {
@@ -122,6 +127,33 @@ void test_low_rate_configures(void) {
 }  // namespace
 
 
+void test_low_fill_blocks_default_floor(void) {
+    static Feed f;
+    f.holeEvery = 5;  // 60% of slots, as seen on Robert's Bedroom
+    f.pps = 50;
+    TEST_ASSERT_TRUE(f.engine.configure(50));
+    f.engine.applyThreshold(0);
+    f.run(30, false);
+    TEST_ASSERT_TRUE(f.engine.calibrating());
+    TEST_ASSERT_FALSE(f.engine.ready());
+}
+
+void test_lower_floor_calibrates_at_low_fill(void) {
+    static Feed f;
+    f.holeEvery = 5;
+    f.pps = 50;
+    TEST_ASSERT_TRUE(f.engine.configure(50, 50));
+    TEST_ASSERT_EQUAL_UINT32(25, f.engine.minValidSlots());
+    f.engine.applyThreshold(0);
+    f.run(30, false);
+    TEST_ASSERT_EQUAL_INT((int)CsiMotion::Engine::CalResult::Ok, (int)f.lastCal);
+    TEST_ASSERT_TRUE(f.engine.ready());
+    f.run(10, true);
+    TEST_ASSERT_TRUE(f.sawMotion);
+    f.run(10, false);
+    TEST_ASSERT_FALSE(f.engine.motion());
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_calibrates_then_detects_motion_and_clears);
@@ -129,5 +161,7 @@ int main(void) {
     RUN_TEST(test_motion_during_calibration_does_not_finish_it);
     RUN_TEST(test_reset_clears_motion);
     RUN_TEST(test_low_rate_configures);
+    RUN_TEST(test_low_fill_blocks_default_floor);
+    RUN_TEST(test_lower_floor_calibrates_at_low_fill);
     return UNITY_END();
 }
