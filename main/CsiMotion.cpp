@@ -58,6 +58,7 @@ using namespace espectre;
 
 constexpr uint32_t kPpsMin = 10, kPpsMax = 100, kPpsDefault = 100;  // 100 = ESPectre's validated rate
 constexpr uint32_t kMinOccMin = 30, kMinOccMax = 100, kMinOccDefault = 70;  // 70 = ESPectre's floor
+constexpr uint32_t kHoldMax = 600, kHoldDefault = 0;  // s; 0 = ESPectre's raw on/off
 constexpr uint32_t kDropStreakReset = 8;       // ESPectre's DETECTOR_RESET_DROP_STREAK
 constexpr UBaseType_t kQueueLen = 20;
 constexpr uint32_t kTaskStack = 4608;
@@ -67,6 +68,7 @@ constexpr int kIcmpTos = 46 << 2;              // DSCP EF, as ESPectre: asks WMM
 std::atomic<bool> enabled{false};
 std::atomic<uint32_t> pps{kPpsDefault};
 std::atomic<uint32_t> minOcc{kMinOccDefault};
+std::atomic<uint32_t> holdSec{kHoldDefault};
 std::atomic<float> thresholdSetting{0};  // 0 = calibrate at start
 std::atomic<uint32_t> settingsGen{0};    // bumped on any change csiTask has to apply
 std::atomic<bool> recalibrate{false};
@@ -221,7 +223,11 @@ struct Detection {
     Engine engine;
     uint32_t lastSlots = 0;
 
-    bool configure(uint32_t rate, uint32_t occ) { return engine.configure(rate, (uint8_t)occ); }
+    bool configure(uint32_t rate, uint32_t occ) {
+        if (!engine.configure(rate, (uint8_t)occ)) return false;
+        engine.setHold(holdSec.load());
+        return true;
+    }
 
     void applyThreshold() {
         const float t = thresholdSetting.load();
@@ -419,6 +425,7 @@ void csiTask(void*) {
             const uint32_t gen = settingsGen.load();
             if (now >= nextCheck || gen != seenGen) {  // once a second: link still the same?
                 nextCheck = now + 1000000;
+                if (armed) e->engine.setHold(holdSec.load());
                 esp_netif_ip_info_t ip;
                 const bool up = staAddress(ip);
                 const uint32_t rate = std::clamp<uint32_t>(pps.load(), kPpsMin, kPpsMax);
@@ -495,6 +502,7 @@ void ConnectToWifi() {
     enabled = Settings::checkbox("csi_motion", false, "Wi-Fi CSI motion sensing (experimental; pings the gateway)");
     pps = (uint32_t)Settings::integer("csi_pps", kPpsMin, kPpsMax, kPpsDefault, "CSI ping rate per second (10-100)");
     minOcc = (uint32_t)Settings::integer("csi_min_occ", kMinOccMin, kMinOccMax, kMinOccDefault, "CSI minimum slot fill % before detecting (30-100, ESPectre 70)");
+    holdSec = (uint32_t)Settings::integer("csi_hold", 0, kHoldMax, kHoldDefault, "CSI motion hold in seconds after the last motion (0-600, 0 = off)");
     float t = Settings::floating("csi_threshold", 0, 1, 0, "CSI motion threshold 0-1 (0 = calibrate after start)");
     thresholdSetting = (t > 0 && t < 1) ? t : 0;
 }
@@ -533,6 +541,7 @@ bool SendOnline() {
     motionPublished = false;  // republish the retained state too
     return pub((roomsTopic + "/csi_sensing").c_str(), 0, true, enabled.load() ? "ON" : "OFF")
         && pub((roomsTopic + "/csi_pps").c_str(), 0, true, toStr((unsigned long)pps.load()).c_str())
+        && pub((roomsTopic + "/csi_hold").c_str(), 0, true, toStr((unsigned long)holdSec.load()).c_str())
         && pub((roomsTopic + "/csi_min_occ").c_str(), 0, true, toStr((unsigned long)minOcc.load()).c_str())
         && pub((roomsTopic + "/csi_threshold").c_str(), 0, true, fmtThreshold(thresholdSetting.load()).c_str());
 }
@@ -560,6 +569,13 @@ bool Command(const std::string& command, const std::string& pay, bool* rediscove
         Settings::spurt("/csi_pps", toStr((unsigned long)r));
         settingsGen++;
         return true;
+    }
+    if (command == "csi_hold") {
+        long v = pay.empty() ? (long)kHoldDefault : strtol(pay.c_str(), nullptr, 10);
+        uint32_t r = (uint32_t)std::clamp<long>(v, 0, kHoldMax);
+        holdSec = r;
+        Settings::spurt("/csi_hold", toStr((unsigned long)r));
+        return true;  // csiTask picks it up within 1 s; no re-arm, so no recalibration
     }
     if (command == "csi_min_occ") {
         long v = pay.empty() ? (long)kMinOccDefault : strtol(pay.c_str(), nullptr, 10);
@@ -601,6 +617,7 @@ void AddTelemetry(JsonDocument& doc) {
     teleSlots = s.slots;
     teleSent = s.sent;
     doc["csiOcc"] = s.windowSlots ? (100 * s.occupancy + s.windowSlots / 2) / s.windowSlots : 0;
+    if (holdSec.load()) doc["csiHold"] = holdSec.load();
     if (minOcc.load() != kMinOccDefault) doc["csiMinOcc"] = minOcc.load();
     doc["csiThr"] = roundf(s.threshold * 1000) / 1000;
     if (s.ready) doc["csiSc"] = roundf(s.score * 1000) / 1000;

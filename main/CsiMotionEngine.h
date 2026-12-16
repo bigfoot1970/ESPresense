@@ -106,7 +106,12 @@ class Engine {
 
     bool calibrating() const { return calibrating_; }
     bool ready() const { return detector_->is_ready(); }
-    bool motion() const { return !calibrating_ && effective_ == espectre::MotionState::MOTION; }
+    bool motion() const { return !calibrating_ && (effective_ == espectre::MotionState::MOTION || held_); }
+    // Keep motion on until no MOTION evaluation for this long (packet time). 0 = ESPectre's raw output.
+    void setHold(uint32_t seconds) {
+        holdUs_ = std::min<uint32_t>(seconds, 3600U) * 1000000U;
+        if (!holdUs_) held_ = false;
+    }
     float score() const { return detector_->get_motion_metric(); }
     float threshold() const { return detector_->get_threshold(); }
     uint32_t occupancy() const { return sampler_.occupancy_slots(); }
@@ -125,6 +130,8 @@ class Engine {
     CalResult calResult_ = CalResult::None;
     bool havePending_ = false;
     uint32_t minValid_ = 0;
+    uint32_t holdUs_ = 0, lastMotionTs_ = 0;
+    bool held_ = false;
     int8_t pendingCsi_[espectre::HT20_CSI_LEN] = {};
     uint32_t pendingTs_ = 0;
     int8_t pendingRssi_ = 0;
@@ -135,6 +142,7 @@ class Engine {
     void resetHits() {
         effective_ = pendingState_ = espectre::MotionState::IDLE;
         pendingHits_ = 0;
+        held_ = false;
     }
 
     void clearHistory() {
@@ -226,6 +234,12 @@ class Engine {
                 detector_->update_state();
                 // Not ready = no evidence: hold the debounced state rather than count an IDLE hit.
                 if (detector_->is_ready()) hitFilter(detector_->get_state());
+            }
+            if (effective_ == espectre::MotionState::MOTION) {
+                lastMotionTs_ = pendingTs_;
+                held_ = holdUs_ > 0;
+            } else if (held_ && pendingTs_ - lastMotionTs_ >= holdUs_) {
+                held_ = false;
             }
         }
         if (due) cadence_.after_evaluation();

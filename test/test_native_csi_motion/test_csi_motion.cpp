@@ -154,6 +154,25 @@ void test_lower_floor_calibrates_at_low_fill(void) {
     TEST_ASSERT_FALSE(f.engine.motion());
 }
 
+void test_hold_keeps_motion_on_then_clears(void) {
+    static Feed f;
+    TEST_ASSERT_TRUE(f.engine.configure(100));
+    f.engine.applyThreshold(0);
+    f.run(20, false);
+    TEST_ASSERT_EQUAL_INT((int)CsiMotion::Engine::CalResult::Ok, (int)f.lastCal);
+    f.engine.setHold(5);
+    f.run(4, true);
+    TEST_ASSERT_TRUE(f.engine.motion());
+    f.run(3, false);  // raw output has cleared by now; the hold keeps it on
+    TEST_ASSERT_TRUE(f.engine.motion());
+    f.run(5, false);
+    TEST_ASSERT_FALSE(f.engine.motion());
+    f.engine.setHold(0);
+    f.run(4, true);
+    f.run(3, false);  // no hold: cleared
+    TEST_ASSERT_FALSE(f.engine.motion());
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_calibrates_then_detects_motion_and_clears);
@@ -163,5 +182,6 @@ int main(void) {
     RUN_TEST(test_low_rate_configures);
     RUN_TEST(test_low_fill_blocks_default_floor);
     RUN_TEST(test_lower_floor_calibrates_at_low_fill);
+    RUN_TEST(test_hold_keeps_motion_on_then_clears);
     return UNITY_END();
 }
