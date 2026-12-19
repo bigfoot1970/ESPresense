@@ -1,0 +1,55 @@
+# Lovelace view for the ESP-SDR noise monitor (needs apexcharts-card, already installed).
+title: 2.4 GHz noise
+path: rf-noise
+cards:
+  - type: custom:apexcharts-card
+    header: {show: true, title: "2.4 GHz spectrum, last 30 s (relative dB)"}
+    graph_span: 1min
+    span: {end: minute}
+    chart_type: line
+    apex_config:
+      xaxis: {type: numeric, min: 2390, max: 2490, title: {text: MHz}}
+      annotations:
+        xaxis:
+          - {x: 2402, borderColor: "#3b82f6", label: {text: BLE37}}
+          - {x: 2426, borderColor: "#3b82f6", label: {text: BLE38}}
+          - {x: 2480, borderColor: "#3b82f6", label: {text: BLE39}}
+          - {x: 2412, label: {text: ch1}}
+          - {x: 2437, label: {text: ch6}}
+          - {x: 2462, label: {text: ch11}}
+    series:
+      - entity: sensor.espsdr_band_floor
+        name: avg power
+        data_generator: |
+          const a = entity.attributes, out = [];
+          (a.spectrum || []).forEach((v, i) => { if (v !== null) out.push([a.f_start_mhz + (i + 0.5) * a.step_mhz, v]); });
+          return out;
+  - type: markdown
+    title: By channel (last 30 s)
+    content: |
+      | Ch | Floor dB | Avg dB | Peak dB | Busy % |
+      |---|---|---|---|---|
+      {%- for ch in range(1, 14) %}
+      {%- set e = 'sensor.espsdr_ch%02d_floor' % ch %}
+      | {{ ch }} | {{ states(e) }} | {{ state_attr(e, 'avg') }} | {{ state_attr(e, 'peak') }} | {{ states('sensor.espsdr_ch%02d_busy' % ch) }} |
+      {%- endfor %}
+      {%- for b in [37, 38, 39] %}
+      {%- set e = 'sensor.espsdr_ble%d_busy' % b %}
+      | BLE {{ b }} | {{ state_attr(e, 'floor') }} | {{ state_attr(e, 'avg') }} | {{ state_attr(e, 'peak') }} | {{ states(e) }} |
+      {%- endfor %}
+  - type: history-graph
+    title: Noise floor (dB, relative)
+    hours_to_show: 24
+    entities:
+      - sensor.espsdr_band_floor
+      - sensor.espsdr_ch01_floor
+      - sensor.espsdr_ch06_floor
+      - sensor.espsdr_ch11_floor
+  - type: history-graph
+    title: Busy %
+    hours_to_show: 24
+    entities:
+      - sensor.espsdr_band_busy
+      - sensor.espsdr_ble37_busy
+      - sensor.espsdr_ble38_busy
+      - sensor.espsdr_ble39_busy

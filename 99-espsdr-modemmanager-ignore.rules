@@ -1,0 +1,3 @@
+# Keep ModemManager from probing/resetting Espressif native-USB boards (VID 303a).
+# Install: sudo cp 99-espsdr-modemmanager-ignore.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+ATTRS{idVendor}=="303a", ENV{ID_MM_DEVICE_IGNORE}="1"

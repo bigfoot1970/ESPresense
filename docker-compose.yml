@@ -1,0 +1,28 @@
+# ESP-SDR 2.4 GHz noise monitor. Run from ~claude-ops/esp-sdr-monitor on 10.0.0.41:
+#   sudo docker compose up -d --build
+services:
+  espsdr-noise:
+    build: ./reader
+    image: espsdr-noise:local
+    container_name: espsdr-noise
+    restart: unless-stopped
+    network_mode: host            # reaches mosquitto on 127.0.0.1:1883
+    devices:
+      # Set to the S3's native-USB path under /dev/serial/by-id once it's plugged in
+      - ${ESPSDR_DEV:-/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_CHANGE-ME-if00}:/dev/espsdr
+    environment:
+      SERIAL_PORT: /dev/espsdr
+      MQTT_HOST: 127.0.0.1
+      MQTT_PORT: "1883"
+      RATE_CODE: "1"              # 40 MS/s
+      FFT_BINS: "1024"            # ~39 kHz per bin
+      STEPS_MHZ: "2408,2438,2468" # 3 tunes cover ~2393-2483 MHz
+      USABLE_HALF_SPAN_MHZ: "15"
+      DWELL_MS: "400"
+      PUBLISH_S: "30"
+      GAIN: "mid"                 # fixed gain so readings compare over time; "auto" = chip AGC
+      MIRROR: "0"
+      BUSY_DB: "10"
+    logging:
+      driver: json-file
+      options: {max-size: "2m", max-file: "2"}
