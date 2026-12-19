@@ -7,11 +7,16 @@ services:
     container_name: espsdr-noise
     restart: unless-stopped
     network_mode: host            # reaches mosquitto on 127.0.0.1:1883
-    devices:
-      # Set to the S3's native-USB path under /dev/serial/by-id once it's plugged in
-      - ${ESPSDR_DEV:-/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_CHANGE-ME-if00}:/dev/espsdr
+    # Whole /dev with access limited to ttyACM (major 166), so the S3 can re-enumerate
+    # (resets, replug) without restarting the container. SELinux label off for /dev access.
+    volumes:
+      - /dev:/dev
+    device_cgroup_rules:
+      - "c 166:* rmw"
+    security_opt:
+      - label=disable
     environment:
-      SERIAL_PORT: /dev/espsdr
+      SERIAL_PORT: ${ESPSDR_DEV:-/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_CHANGE-ME-if00}
       MQTT_HOST: 127.0.0.1
       MQTT_PORT: "1883"
       RATE_CODE: "1"              # 40 MS/s
@@ -21,7 +26,8 @@ services:
       DWELL_MS: "400"
       PUBLISH_S: "30"
       GAIN: "mid"                 # fixed gain so readings compare over time; "auto" = chip AGC
-      MIRROR: "0"
+      MIRROR: "1"                 # S3 SPEC output is mirrored (checked Dec 19 with overlapping tunes)
+      BANDWIDTH_MHZ: "30"         # analog filter ~ usable span; 0 (widest) let out-of-band signals alias into the edges
       BUSY_DB: "10"
     logging:
       driver: json-file

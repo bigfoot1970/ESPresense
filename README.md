@@ -32,7 +32,7 @@ command gives on-chip FFT spectra over native USB.
    by-id path, `sudo docker compose up -d --build`.
 5. Check: 22+ sensor.espsdr_* entities appear via MQTT discovery.
 6. Sanity: the channel your busiest AP uses should show the highest busy %.
-   If it shows mirrored (ch 1 <-> 11 swapped), set MIRROR=1. If floor sits
+   If it shows mirrored (ch 1 <-> 11 swapped), MIRROR=1 is now the default (verified). If floor sits
    at 0 dB, raise GAIN; if band avg pins high or peak ~127 dB, lower it.
 
 ## Test (no hardware)
