@@ -23,8 +23,8 @@ size_t Configure(const std::string& setting);
 size_t KeyCount();
 
 // serviceData: raw 0xFEED service data. nowMs: millis(). Returns the key name or nullptr.
-// Never blocks for long except the first sync of a key (one full 8641-step search, rate
-// limited to one per 60 s across all keys).
+// Never blocks for long except a full 8641-step search per key, run for a key's first sync
+// and again once it has gone unmatched for 15 min (rate limited to one per 60 s across all keys).
 const char* Resolve(const uint8_t* serviceData, size_t len, uint32_t nowMs);
 
 // For tests/telemetry.

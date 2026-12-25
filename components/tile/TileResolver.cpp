@@ -8,7 +8,7 @@ namespace {
 constexpr int WIN = 3;                       // check predicted ctr -WIN..+WIN
 constexpr uint32_t STEP_MS = 15UL * 60000UL;  // counter period
 constexpr uint32_t FULL_SEARCH_GAP_MS = 60000UL;
-constexpr uint32_t RESYNC_AFTER_MS = 6UL * 3600000UL;  // window missing this long -> allow full search again
+constexpr uint32_t RESYNC_AFTER_MS = 15UL * 60000UL;    // window missing this long -> allow full search again
 constexpr size_t NEG_CACHE = 16;
 
 struct Key {
@@ -16,6 +16,7 @@ struct Key {
     uint8_t seed[16];
     int ctr = -1;           // last matched counter
     uint32_t ctrAtMs = 0;   // when it matched
+    bool stale = false;     // synced once, then unmatched for RESYNC_AFTER_MS
     int winCenter = -1;     // counter the window below was built around
     uint8_t win[2 * WIN + 1][8];
 };
@@ -61,6 +62,17 @@ int predicted(const Key& k, uint32_t nowMs) {
 void matched(Key& k, int ctr, uint32_t nowMs) {
     k.ctr = ctr;
     k.ctrAtMs = nowMs;
+    k.stale = false;
+}
+
+// A pid cached as "not ours" while every key counted as synced may belong to a key that has
+// now gone stale, so drop the cache once per loss to let the full search see it.
+void noteStale(uint32_t nowMs) {
+    for (auto& k : keys)
+        if (!k.stale && k.ctr >= 0 && nowMs - k.ctrAtMs > RESYNC_AFTER_MS) {
+            k.stale = true;
+            clearNeg();
+        }
 }
 
 }  // namespace
@@ -99,6 +111,7 @@ uint32_t FullSearches() { return fullSearches; }
 const char* Resolve(const uint8_t* sd, size_t len, uint32_t nowMs) {
     if (keys.empty() || !hmac || len < 10 || sd[0] != 2) return nullptr;
     const uint8_t* pid = sd + 2;
+    noteStale(nowMs);
     if (isNeg(pid)) return nullptr;
 
     // 1. Window around each synced key's predicted counter.
@@ -116,7 +129,7 @@ const char* Resolve(const uint8_t* sd, size_t len, uint32_t nowMs) {
             }
     }
 
-    // 2. Full search for keys never synced (or lost for hours), rate limited.
+    // 2. Full search for keys never synced (or lost for RESYNC_AFTER_MS), rate limited.
     bool anyNeed = false;
     for (auto& k : keys)
         if (k.ctr < 0 || nowMs - k.ctrAtMs > RESYNC_AFTER_MS) anyNeed = true;

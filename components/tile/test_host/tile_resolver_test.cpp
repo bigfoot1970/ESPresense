@@ -31,7 +31,17 @@ int main(){
  const char* S="f0e1d2c3b4a5968778695a4b3c2d1e0f"; uint8_t s2[10]; sd(S,8640,s2); calls=0; r=Resolve(s2,10,t+70000); assert(r&&!strcmp(r,"cat")); printf("cat ctr 8640 ok\n");
  sd(S,0,s2); r=Resolve(s2,10,t+70000+15*60000); assert(r&&!strcmp(r,"cat")); printf("wrap ok ctr=%d\n",LastCounter(1));
  // all synced: foreign -> no full search
- uint8_t h[10]={2,0,7,7,7,7,7,7,7,7}; calls=0; r=Resolve(h,10,t+80000+15*60000); assert(!r); printf("foreign all-synced calls=%d\n",calls);
+ sd(W,3150,a); r=Resolve(a,10,t+75000+15*60000); assert(r&&!strcmp(r,"dog"));  // keep dog synced too
+ uint8_t h[10]={2,0,7,7,7,7,7,7,7,7}; uint32_t n=FullSearches(); r=Resolve(h,10,t+140000+15*60000); assert(!r&&FullSearches()==n); printf("foreign all-synced: no full search ok\n");
  // timing full search
  Configure(std::string("dog:")+W); sd(W,8000,a); auto t0=std::chrono::steady_clock::now(); Resolve(a,10,1); printf("host full %lld us\n",(long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-t0).count());
+ // lost sync: counter jumps outside the window; full search returns after 15 min, not before
+ Configure(std::string("dog:")+W); uint32_t m=100000; sd(W,100,a); r=Resolve(a,10,m); assert(r);
+ uint8_t j[10]; sd(W,5000,j); uint32_t full=FullSearches(); r=Resolve(j,10,m+5*60000); assert(!r&&FullSearches()==full);
+ r=Resolve(j,10,m+15*60000); assert(!r&&FullSearches()==full); printf("jump held for 15 min ok\n");
+ // same pid, already cached as not ours, must still be searched once the key is stale
+ r=Resolve(j,10,m+15*60000+1); assert(r&&!strcmp(r,"dog")&&FullSearches()==full+1&&LastCounter(0)==5000); printf("resync after 15 min ok\n");
+ // stale key, pid that is not ours: searched once, then cached
+ uint8_t x[10]={2,0,5,5,5,5,5,5,5,5}; uint32_t late=m+40*60000; full=FullSearches(); r=Resolve(x,10,late); assert(!r&&FullSearches()==full+1);
+ r=Resolve(x,10,late+120000); assert(!r&&FullSearches()==full+1); printf("stale foreign searched once ok\n");
  puts("ALL OK");}
