@@ -1,1 +1,2 @@
 Custom ESPresense builds for HA OTA. -chip = chip info; -cd = + disconnect reasons; -cd2 = + esp-mqtt abort reason; -t30 = MQTT network timeout 30 s (test); -pf = Tile/iBeacon advert pre-filter; -c3 = ESP32-C3 (USB CDC console; *-FULL.bin = bootloader+partitions+app for first USB flash at 0x0). -touch = ESP32 capacitive touch pads (binary or short/long event); ESP-IDF v5.4.4; *-i55 = v5.5.6.
+-r15 = a Tile that falls out of sync is searched again after 15 min (was 6 h).
